@@ -126,11 +126,15 @@ export async function onRequestPost({ request, env, params }) {
     statements.push(
       env.DB
         .prepare(
+          // Guarded on the order still being in the status this request
+          // read, so the lines and the order row are written together or
+          // not at all (see the order UPDATE below).
           `UPDATE order_vehicles
               SET gallons = ?, billed_price_mills = ?, line_total_cents = ?
-            WHERE id = ?`
+            WHERE id = ?
+              AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = ?)`
         )
-        .bind(gallons, billedMills, cents, v.id)
+        .bind(gallons, billedMills, cents, v.id, params.id, order.status)
     );
   }
 
@@ -162,12 +166,19 @@ export async function onRequestPost({ request, env, params }) {
                 settlement_method = ?,
                 status = CASE WHEN status = 'delivered' THEN status ELSE 'delivered' END,
                 delivered_at = COALESCE(delivered_at, datetime('now'))
-          WHERE id = ?`
+          WHERE id = ? AND status = ?`
       )
-      .bind(fuelTotal, sourceDate, settlement, params.id)
+      .bind(fuelTotal, sourceDate, settlement, params.id, order.status)
   );
 
-  await env.DB.batch(statements);
+  // The batch is one transaction, and every statement in it is conditional
+  // on the status read above. If the customer cancelled in between, nothing
+  // is written and a cancelled order does not end up settled with a fuel
+  // charge on it.
+  const results = await env.DB.batch(statements);
+  if (!results[results.length - 1]?.meta?.changes) {
+    return fail('This order just changed. Reload it and try again.', 409);
+  }
 
   return json({
     ok: true,

@@ -91,8 +91,18 @@ export async function onRequestPost({ request, env, params }) {
     if (body.reason) { sets.push('cancellation_reason = ?'); binds.push(body.reason); }
   }
 
-  binds.push(params.id);
-  await env.DB.prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ?`).bind(...binds).run();
+  // Conditional on the status this request read. A customer can cancel
+  // from their phone between that read and this write; an unconditional
+  // UPDATE would put a cancelled order back on the road with the
+  // cancellation fee still on it.
+  binds.push(params.id, order.status);
+  const res = await env.DB
+    .prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ? AND status = ?`)
+    .bind(...binds)
+    .run();
+  if (!res.meta?.changes) {
+    return fail('This order just changed. Reload it and try again.', 409);
+  }
 
   return json({
     ok: true,
