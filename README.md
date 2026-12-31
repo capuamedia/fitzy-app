@@ -86,11 +86,12 @@ Maps API — the zone is already on the location row, so pricing is
 deterministic, auditable, and survives a Google outage.
 
 **Money moves twice.** The delivery fee and tip are charged at booking. Fuel
-is charged after delivery, on actual gallons pumped, at the rate that was
-posted that morning and **locked onto the order when the customer booked**.
-The customer always knows the rate before committing; they just don't know the
-gallons yet. Every screen that shows money has to keep those two halves
-visually distinct.
+is charged after delivery, on actual gallons pumped, at the rate posted for
+the **delivery date**. Nothing is locked at booking: the rate shown then is a
+reference, kept on the order only so the receipt can show what moved. If no
+rate was posted that morning, the last posted one carries forward. Every
+screen that shows money has to keep those two halves visually distinct, and
+none may show a fuel amount before delivery.
 
 **Meter photos are the proof.** Justin photographs the pump meter at each
 fill. Those photos are referenced from the invoice and are the reason a
