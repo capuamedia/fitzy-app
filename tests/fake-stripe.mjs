@@ -12,9 +12,11 @@ export function fakeStripe() {
     calls: [], intents: new Map(), refunds: [], subs: new Map(), cards: new Map(), setups: new Map(),
     products: new Set(), keys: new Map(), defaults: new Map(),
     behaviour: {},      // pm id -> 'decline' | 'approve'; anything else works
+    refundsPend: false, // new refunds start 'pending', which counts as sent
     refundFails: null,  // an HTTP status to answer the next refund with
     /** One per request. 'before': never arrives. 'after': done, but we never hear. fn: run mid-request. */
     next: [],
+    period: ['2026-01-31T20:00Z', '2026-02-28T20:00Z'].map((d) => Date.parse(d) / 1000), // of a new subscription
     counts: { cus: 100 },
     watch: null,        // told about every charge and refund the app makes, at the moment it lands
   };
@@ -52,7 +54,7 @@ export function fakeStripe() {
         assert.ok(!form.confirm, 'made first, charged once its id is written down');
         assert.equal(form['allowed_payment_method_types[0]'], 'card');
         const pi = {
-          id: id('pi'), status: 'requires_confirmation', amount: Number(form.amount), amount_received: 0,
+          id: id('pi'), status: 'requires_payment_method', amount: Number(form.amount), amount_received: 0,
           customer: form.customer, client_secret: 'cs', created: now(),
           metadata: { order_id: form['metadata[order_id]'], kind: form['metadata[kind]'] },
         };
@@ -81,7 +83,7 @@ export function fakeStripe() {
       const pi = s.intents.get(form.payment_intent);
       const left = pi.amount_received - s.refunded(pi.id);
       if (Number(form.amount) > left) return err(400, { code: 'charge_already_refunded' });
-      const re = { id: id('re'), status: 'succeeded', amount: Number(form.amount), payment_intent: pi.id, metadata: { order_id: form['metadata[order_id]'], payment_id: form['metadata[payment_id]'] } };
+      const re = { id: id('re'), status: s.refundsPend ? 'pending' : 'succeeded', amount: Number(form.amount), payment_intent: pi.id, metadata: { order_id: form['metadata[order_id]'], payment_id: form['metadata[payment_id]'] } };
       s.refunds.push(re);
       s.watch?.('refund', pi);
       return [200, { ...re }];
@@ -104,14 +106,16 @@ export function fakeStripe() {
         const sub = {
           id: id('sub'), status: 'active', customer: form.customer, cancel_at_period_end: false, cancel_at: null,
           metadata: { membership_id: form['metadata[membership_id]'] },
-          items: { data: [{ current_period_start: Date.parse('2026-01-31T20:00Z') / 1000, current_period_end: Date.parse('2026-02-28T20:00Z') / 1000 }] },
+          items: { data: [{ current_period_start: s.period[0], current_period_end: s.period[1] }] },
         };
         s.subs.set(sub.id, sub);
+        s.watch?.('join', sub);
         return [200, structuredClone(sub)];
       }
       const sub = s.subs.get(key);
       if (!sub) return err(404, { code: 'resource_missing' });
-      if (method === 'DELETE') sub.status = 'canceled';
+      if (sub.status === 'canceled' && method !== 'GET') return err(method === 'DELETE' ? 404 : 400, { type: 'invalid_request_error', code: 'resource_missing' });
+      if (method === 'DELETE') { sub.status = 'canceled'; sub.ended_at = now(); }
       if (method === 'POST') sub.cancel_at_period_end = form.cancel_at_period_end === 'true';
       return [200, structuredClone(sub)];
     }
@@ -134,7 +138,7 @@ export function fakeStripe() {
     return assert.fail(`unhandled ${method} ${path}`);
   }
 
-  s.refunded = (pi) => s.refunds.filter((r) => r.payment_intent === pi && r.status === 'succeeded').reduce((n, r) => n + r.amount, 0);
+  s.refunded = (pi) => s.refunds.filter((r) => r.payment_intent === pi && ['succeeded', 'pending'].includes(r.status)).reduce((n, r) => n + r.amount, 0);
   /** Money Stripe holds for an order, all charges less all refunds. */
   s.held = (orderId) => [...s.intents.values()].filter((p) => p.metadata.order_id === orderId)
     .reduce((n, p) => n + p.amount_received - s.refunded(p.id), 0);
@@ -159,8 +163,9 @@ export function fakeStripe() {
     const trick = s.next.shift();
     if (trick === 'before') throw new Error('socket');
     // Turned away before anything was looked at, so nothing is stored.
-    if ([401, 403, 429].includes(trick)) {
-      return new Response('{"error":{"type":"invalid_request_error"}}', { status: trick });
+    // 409: the same key is in use by a request still running.
+    if ([401, 403, 409, 429].includes(trick)) {
+      return new Response(JSON.stringify({ error: { type: trick === 409 ? 'idempotency_error' : 'invalid_request_error' } }), { status: trick });
     }
     // Stored under the key, like any other answer. 500: nothing was done.
     // '500 done': it was done all the same.

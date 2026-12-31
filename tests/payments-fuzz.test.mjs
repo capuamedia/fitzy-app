@@ -251,7 +251,7 @@ async function run(seed, log) {
     'cancel twice at once': async () => { await steps.cancel(); await Promise.all([steps.cancel(), steps.cancel()]); },
     'late fee': () => P.chargeCancellationFee(env, 'o1'),
     abandon: async () => {
-      if (order().status !== 'scheduled') return;
+      if (order().status !== 'scheduled' || !get("SELECT 1 FROM payments WHERE kind='booking'")) return;
       x(`UPDATE orders SET status='cancelled', cancelled_at=datetime('now') WHERE booking_payment_status != 'paid'`);
       if (order().status === 'cancelled') await P.abandonBooking(env, 'o1');
     },
@@ -264,7 +264,7 @@ async function run(seed, log) {
       if (p) f.byHand(p.id, pick([200, 1000, p.amount]) > p.amount_received - f.refunded(p.id) ? p.amount_received - f.refunded(p.id) : 200).hand = true;
     },
     'a refund bounces': () => {
-      const r = pick(f.refunds.filter((q) => q.status === 'succeeded' && !q.hand));
+      const r = pick(f.refunds.filter((q) => q.status !== 'failed' && !q.hand));
       if (r) r.status = 'failed';
     },
     join: () => P.startMembership(env, 'm1'),
@@ -283,10 +283,11 @@ async function run(seed, log) {
     const count = 4 + Math.floor(next() * 14);
     for (let i = 0; i < count; i += 1) {
       const name = pick(names);
-      const trick = () => pick(['before', 'after', 500, '500 done', 401, 429, 'event', 'step']);
+      const trick = () => pick(['before', 'after', 500, '500 done', 401, 409, 429, 'event', 'step']);
       f.next = chance(0.45) ? [...Array(Math.floor(next() * 5)).fill(null), trick(), ...(chance(0.3) ? [trick()] : [])] : [];
       for (const c of cards) f.behaviour[c] = pick([null, null, null, 'decline', 'approve']);
       if (chance(0.05)) f.refundFails = 400;
+      f.refundsPend = chance(0.3);
       log.push(`${name}  next=${JSON.stringify(f.next)} cards=${cards.map((c) => f.behaviour[c] ?? 'ok')}${f.refundFails ? ' refund refused' : ''}`);
       // Something else happening while Stripe is still answering.
       f.next = f.next.map((t) => (t === 'event' ? oneEvent

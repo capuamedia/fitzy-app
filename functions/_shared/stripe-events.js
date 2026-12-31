@@ -11,11 +11,10 @@
  * that is still right in either case.
  */
 
-import { listRefunds, readIntent, retrieveSubscription, readSubscription } from './stripe.js';
+import { listRefunds, readIntent, readSubscription } from './stripe.js';
 import {
   CHARGE_KINDS, purseOf, intentStatements, refundListStatements, reviewStatement,
-  settleIfCancelled, endOrphanedSubscription, orphanEnded,
-  adoptCard, membershipStatus, cycleFrom,
+  settleIfCancelled, syncMembership, attachStatement, endedStatement, adoptCard, cycleFrom,
 } from './payments.js';
 
 /** The events to subscribe the endpoint to. Listed in docs/payments.md. */
@@ -116,8 +115,6 @@ function invoiceLedger(db, invoice, sub, status, cents) {
     .bind(crypto.randomUUID(), cents, status, invoice.id, `invoice:${invoice.id}`, sub.id, sub.membershipId);
 }
 
-const isoFrom = (seconds) => new Date(seconds * 1000).toISOString().slice(0, 19).replace('T', ' ');
-
 const handlers = {
   'payment_intent.succeeded': chargeSucceeded,
 
@@ -176,10 +173,9 @@ const handlers = {
           WHERE kind = 'subscription' AND status IN ('pending','unknown')
             AND membership_id IN (SELECT id FROM memberships WHERE ${MATCH})`
       ).bind(sub.id, sub.id, sub.membershipId),
-      // Kept even on a membership that has ended, so the subscription can
-      // be found and ended too.
-      db.prepare('UPDATE memberships SET stripe_subscription_id = ? WHERE id = ? AND stripe_subscription_id IS NULL')
-        .bind(sub.id, sub.membershipId),
+      // Even on a membership that has ended, so that the subscription can be
+      // found and ended too.
+      attachStatement(db, sub.id, sub.membershipId),
     ];
     const period = invoicePeriod(invoice);
     if (period) {
@@ -209,30 +205,16 @@ const handlers = {
     ];
   },
 
-  'customer.subscription.updated': async (db, payload, env) => {
-    // Two updates can land in the wrong order and nothing in the payload
-    // says which is newer. Ask for the current state instead.
-    const sub = await retrieveSubscription(env, payload.id);
-    if (!sub.ok) throw new Error(`could not read subscription: ${sub.error}`);
-    const status = membershipStatus(sub.status);
-    if (!status) return [];
-    return [db.prepare(
-      `UPDATE memberships
-          SET status = ?, cancel_at_period_end = ?, stripe_subscription_id = ?,
-              cancelled_at = CASE WHEN ? = 'cancelled' THEN COALESCE(cancelled_at, datetime('now'))
-                                  ELSE cancelled_at END
-        WHERE ${MATCH} AND status != 'cancelled'`
-    ).bind(status, sub.cancel_at_period_end ? 1 : 0, sub.id, status, sub.id, sub.membership_id)];
+  // Two of these can land in the wrong order and nothing in the payload says
+  // which is newer. So it only says which subscription to go and ask about.
+  'customer.subscription.updated': (db, payload) => {
+    const sub = readSubscription(payload);
+    return [attachStatement(db, sub.id, sub.membership_id)];
   },
 
   'customer.subscription.deleted': (db, payload) => {
     const sub = readSubscription(payload);
-    return [db.prepare(
-      `UPDATE memberships
-          SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, ?), stripe_subscription_id = ?
-        WHERE ${MATCH}`
-    ).bind(isoFrom(sub.ended_at ?? Math.floor(Date.now() / 1000)), sub.id, sub.id, sub.membership_id),
-    orphanEnded(db, sub.id)];
+    return [attachStatement(db, sub.id, sub.membership_id), endedStatement(db, sub)];
   },
 };
 
@@ -243,10 +225,11 @@ export async function statementsFor(env, event) {
 }
 
 /**
- * What an event means for something that has since been cancelled here.
+ * What has to be asked of Stripe because of an event: a refund for an order
+ * that has since been cancelled, or how a subscription stands now.
  *
  * Runs after the event is recorded, and again if it is delivered again, so
- * a refund that could not be sent is tried until it is.
+ * one that could not be done is tried until it is.
  */
 export async function followUp(env, event) {
   const object = event.data.object;
@@ -261,9 +244,8 @@ export async function followUp(env, event) {
       .prepare('SELECT id FROM memberships WHERE stripe_subscription_id = ?')
       .bind(id)
       .first();
-    if (m) result = await endOrphanedSubscription(env, m.id);
+    if (m) result = await syncMembership(env, m.id);
   }
 
-  const waiting = [result, result?.booking, result?.fuel].find((r) => r?.outcome_unknown);
-  if (waiting) throw new Error(`could not settle a cancellation: ${waiting.error}`);
+  if (result?.outcome_unknown) throw new Error(`not settled yet: ${result.error}`);
 }
