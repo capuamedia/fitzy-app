@@ -21,16 +21,26 @@ import {
  * ------------------------------------------------------------------------- */
 
 /**
- * Nothing about this order's fuel money is waiting for an answer, and it was
- * not settled before payments were on. The second half applies only once
- * they are on; until then those deliveries can be corrected as before.
+ * Nothing about this order's fuel money is waiting for an answer, and it is
+ * not a delivery settled before payments were on. The second half applies
+ * only once they are on, and only while it stands as delivered: one that was
+ * reopened has to be settled again, and is billed like any other.
  */
-export const fuelIsQuiet = (env) => `fuel_payment_status NOT IN (${
-  paymentsReady(env) ? "'processing', 'settled_outside'" : "'processing'"})
+export const fuelIsQuiet = (env) => `fuel_payment_status != 'processing'${
+  paymentsReady(env) ? " AND NOT (fuel_payment_status = 'settled_outside' AND status = 'delivered')" : ''}
   AND NOT EXISTS (SELECT 1 FROM payments p
                    WHERE p.order_id = orders.id
                      AND p.kind IN ('fuel', 'fuel_adjustment', 'fuel_refund')
                      AND p.status IN ('pending', 'unknown'))`;
+
+/**
+ * For the SET of the settling UPDATE. The old settlement went when the
+ * delivery was reopened, so the new one starts unpaid. fuelIsQuiet() in the
+ * same WHERE keeps this off a delivery that was never reopened.
+ */
+export const startFuelAfresh = (env) => (paymentsReady(env)
+  ? "fuel_payment_status = CASE WHEN fuel_payment_status = 'settled_outside' THEN 'not_charged' ELSE fuel_payment_status END,"
+  : '');
 
 /** No booking money has ever moved, so the order can be brought back. */
 export const BOOKING_UNTOUCHED = `booking_payment_status IN ('not_charged', 'not_required', 'settled_outside')
@@ -45,17 +55,34 @@ export const fuelBusyMessage = (order) => (order.fuel_payment_status === 'settle
 const NOT_PAID = ['failed', 'requires_action'];
 const LET_GO_REASON = 'Payment did not go through';
 
-/** An unpaid booking on a live order: known not to have been charged. */
+/**
+ * A booking with no payment on record. Not proof that none was taken: an
+ * approval can reach Stripe before the news of it reaches us.
+ */
 export const bookingUnpaid = (order) =>
   order.booking_total_cents > 0 && NOT_PAID.includes(order.booking_payment_status);
 
 /**
- * A cancelled booking whose charge never succeeded. Only a cancellation
- * writes 'cancelled' here, and only once Stripe says the charge is dead.
+ * What can be said about a booking charge that is not simply paid. Null when
+ * the ordinary terms describe it.
+ *
+ *   never     nothing was charged. Only a cancellation writes 'cancelled',
+ *             and only once Stripe says the charge is dead.
+ *   checking  no payment on record, and Stripe has not said there is none
+ *   outside   booked before payments were on, and never charged by the app
+ *
+ * `payments`: whether they are on. Until then nothing was paid through the
+ * app, and orders read as they always have.
+ * `captured` is what the booking has collected. An unanswered refund is
+ * 'processing' too, and then the payment itself is not in doubt.
  */
-export const bookingNeverCharged = (order) =>
-  order.status === 'cancelled' && order.booking_total_cents > 0
-  && order.booking_payment_status === 'cancelled';
+export function chargeState(order, { payments, captured = 0 }) {
+  if (!(order.booking_total_cents > 0)) return null;
+  return {
+    cancelled: 'never', not_required: payments ? 'outside' : null, failed: 'checking', requires_action: 'checking',
+    processing: captured > 0 ? null : 'checking',
+  }[order.booking_payment_status] ?? null;
+}
 
 const readOrder = (db, orderId) => db
   .prepare(
@@ -66,6 +93,11 @@ const readOrder = (db, orderId) => db
   )
   .bind(orderId)
   .first();
+
+/** A booking already let go, asked about again. */
+const wasDeclined = (order, refusal) => ({
+  state: 'declined', ...refusal, nothing_charged: order.booking_payment_status === 'cancelled',
+});
 
 /** The charge was refused. Free the slot, unless it was paid after all. */
 async function letGo(env, orderId, userId, refusal) {
@@ -86,7 +118,7 @@ async function letGo(env, orderId, userId, refusal) {
     // Paid after all, or somebody moved the order on. The row says which.
     const now = await readOrder(db, orderId);
     if (now.status === 'cancelled') {
-      return now.cancellation_reason === LET_GO_REASON ? { state: 'declined', ...refusal } : { state: 'cancelled' };
+      return now.cancellation_reason === LET_GO_REASON ? wasDeclined(now, refusal) : { state: 'cancelled' };
     }
     return {
       state: {
@@ -146,7 +178,7 @@ export async function payForBooking(env, orderId, userId) {
     }
     const now = await readOrder(env.DB, orderId);
     return now?.cancellation_reason === LET_GO_REASON
-      ? { state: 'declined', message: 'Your card payment did not go through.', needs_card: false }
+      ? wasDeclined(now, { message: 'Your card payment did not go through.', needs_card: false })
       : { state: 'cancelled' };
   }
   try {
@@ -163,11 +195,22 @@ export async function payForBooking(env, orderId, userId) {
  * Settle the money on an order its customer has just cancelled. Every status
  * is written by payments.js; read the order again afterwards.
  *
+ * Fuel first: a delivery can be paid for, reopened and then cancelled, and
+ * none of that is owed any more. What happens to it does not depend on the
+ * booking, nor the booking on it.
+ *
  * The late fee is collected only from somebody whose booking stood: paid, or
  * with nothing to pay. Whether to collect it when the booking charge never
  * went through is the client's decision and has not been made, so it is not.
  */
 export async function settleCancelledBooking(env, orderId) {
+  if (!paymentsReady(env)) return;
+  const fuel = await env.DB
+    .prepare("SELECT 1 AS n FROM payments WHERE order_id = ? AND kind IN ('fuel','fuel_adjustment','fuel_refund') LIMIT 1")
+    .bind(orderId)
+    .first();
+  if (fuel) await settleFuel(env, orderId);
+
   const back = await refundBookingForCancellation(env, orderId);
   if (!back.ok || back.status === 'settled_outside') return;
   const order = await readOrder(env.DB, orderId);
@@ -233,10 +276,28 @@ export async function orderMoney(env, orderId) {
   ]);
   const mine = attention.filter((a) => a.order_id === orderId);
   return {
+    booking: bookingLine(order),
     fuel: fuelState(order, held.cents, unpaid.find((o) => o.id === orderId), mine),
     // The fuel has its own line, and an answer may still be on its way.
     alerts: mine.filter((a) => !a.reason.startsWith('fuel_') && a.reason !== 'no_answer').map(explain),
   };
+}
+
+/** The booking total, for ops: the name of the line, and the same mid-sentence. */
+function bookingLine(order) {
+  if (order.booking_total_cents === 0) return { state: 'none', label: 'Due at booking', phrase: null };
+  const say = (state, label, phrase) => ({ state, label, phrase });
+  switch (order.booking_payment_status) {
+    case 'paid': return say('paid', 'Charged at booking', 'already taken at booking');
+    case 'partially_refunded': return say('refunded', 'Booking, partly refunded', 'charged at booking and partly refunded');
+    case 'refunded': return say('refunded', 'Booking, refunded', 'charged at booking and refunded');
+    case 'processing':
+    case 'requires_action': return say('checking', 'Booking, being checked', 'booking, whose payment is still being checked');
+    case 'failed': return say('failed', 'Booking, payment failed', 'booking, whose payment failed');
+    case 'not_required':
+    case 'settled_outside': return say('outside', 'Booking, paid outside the app', 'booking, which was not charged through the app');
+    default: return say('not_charged', 'Booking, not charged', 'booking, which has not been charged');
+  }
 }
 
 function fuelState(order, held, owed, attention) {
@@ -245,6 +306,10 @@ function fuelState(order, held, owed, attention) {
   const say = (state, title, detail, retry = null) =>
     ({ state, title, detail, retry, held: centsToUsd(held), owed: owed ? centsToUsd(owed.owed_cents) : null });
 
+  if (status === 'settled_outside' && order.status !== 'delivered') {
+    return order.status === 'cancelled' ? null : say('outside', 'Settled once already, outside the app',
+      'Settling again with "Charge card on file" charges the whole amount. If the customer has already paid, choose "Collected cash".');
+  }
   if (status === 'settled_outside') return say('outside', 'Settled before card payments were on', null);
   if (status === 'processing') {
     return say('confirming', 'Fuel payment not confirmed yet',

@@ -355,6 +355,7 @@ load();
 setInterval(() => { if (!selected) load(); }, 60000);
 
 document.getElementById('signout')?.addEventListener('click', async () => {
+  try { sessionStorage.removeItem('fitzy.booking-draft'); } catch { /* storage is off */ }
   await fetch('/api/auth/logout', { method: 'POST' });
   location.href = '/ops/login.html';
 });

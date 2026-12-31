@@ -8,8 +8,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
-import { makeDb, user } from './d1.mjs';
+import { makeDb, user, R } from './d1.mjs';
 import { fakeStripe } from './fake-stripe.mjs';
 import * as B from '../functions/_shared/booking.js';
 import { serviceDate } from '../functions/_shared/lib.js';
@@ -374,7 +375,8 @@ test('cancel late on a booking that was never paid: no fee shown, none taken', a
   const { b } = await place(t, { tip_cents: 1000 });
   makeLate(t, b.order_id);
   const terms = (await see(t, b.order_id)).cancellation;
-  assert.deepEqual([terms.fee_cents, terms.owed_cents, terms.outcome.label], [0, 0, 'Nothing was charged']);
+  assert.deepEqual([terms.fee_cents, terms.owed_cents, terms.outcome.label], [0, 0, 'Booking payment']);
+  assert.match(terms.note, /still checking.*Any amount taken will be returned/);
   const r = await hit(cancel, t.env, { id: b.order_id, body: { expect_fee_cents: 0 } });
   assert.equal(r.s, 200);
   assert.equal(r.b.order.cancelled.outcome.label, 'Nothing was charged');
@@ -597,4 +599,180 @@ test('an unpaid booking is said on the ops order screen', async () => {
   t.s.behaviour.pm_1 = 'approve';
   const { b } = await place(t);
   assert.deepEqual((await opsView(t, b.order_id)).payment_alerts.map((a) => a.reason), ['booking_unpaid']);
+});
+
+/* ------------------------------------------------- found by the review --- */
+
+const page = (path) => readFileSync(`${R}/public/${path}`, 'utf8');
+/** Top-level functions out of a page's script, with `given` in scope. */
+const lift = (path, names, given = {}) => {
+  const src = names.map((n) => {
+    const found = page(path).match(new RegExp(`^(?:async )?function ${n}\\([\\s\\S]*?^}$`, 'm'));
+    assert.ok(found, `${n} in ${path}`);
+    return found[0];
+  }).join('\n');
+  return new Function(...Object.keys(given), `let attempt = null;\n${src}\nreturn { ${names.join(', ')} };`)(...Object.values(given));
+};
+
+test('the page books without crypto.randomUUID, and sends a key only with payments on', async () => {
+  const picked = {
+    location_id: 'l', vehicle_ids: ['v'], delivery_date: 'd', window_start: 'w', tip_cents: null, notes: '',
+    quote: { price: { booking_total_cents: 2499 } },
+  };
+  const send = async (enabled, crypto) => {
+    const sent = [];
+    const { postBooking } = lift('app/book.html', ['newKey', 'keyFor', 'postBooking'], {
+      state: picked, pay: { enabled }, crypto, globalThis: { crypto }, askPay: async () => {},
+      fetch: async (_url, init) => { sent.push(init.body); },
+    });
+    await postBooking(); await postBooking();
+    return sent;
+  };
+  const plain = '{"location_id":"l","vehicle_ids":["v"],"delivery_date":"d","window_start":"w","tip_cents":0,"notes":"","expect_total_cents":2499}';
+  const old = { getRandomValues: (b) => globalThis.crypto.getRandomValues(b) };
+  assert.deepEqual(await send(false, old), [plain, plain]);
+  assert.deepEqual(await send(false, undefined), [plain, plain]);
+  for (const crypto of [old, undefined]) {
+    const [a, b] = (await send(true, crypto)).map((x) => JSON.parse(x));
+    assert.match(a.booking_key, /^[A-Za-z0-9-]{16,64}$/);
+    assert.equal(a.booking_key, b.booking_key);
+    assert.notEqual(JSON.parse((await send(true, crypto))[0]).booking_key, a.booking_key);
+  }
+});
+
+test('approved at Stripe and not yet known here: nobody says nothing was charged', async () => {
+  const t = setup();
+  t.s.behaviour.pm_1 = 'approve';
+  const { b } = await place(t);
+  const id = b.order_id;
+  const pi = [...t.s.intents.values()][0];
+  Object.assign(pi, { status: 'succeeded', amount_received: pi.amount });
+  // Where the page lands when its own follow-up was lost.
+  const live = await see(t, id);
+  assert.match(live.charges.booking.payment.text, /still checking/);
+  assert.doesNotMatch(JSON.stringify(live), /nothing (was|has been) charged|isn't paid/i);
+
+  t.s.next = ['before'];
+  const r = await hit(cancel, t.env, { id, body: { expect_fee_cents: 0 } });
+  assert.equal(t.s.held(id), FEE);
+  assert.doesNotMatch(JSON.stringify(r.b), /nothing was charged/i);
+  assert.match(r.b.order.cancelled.note, /still checking.*Any amount taken will be returned/);
+  await P.reconcilePending(t.env);
+  assert.equal(t.s.held(id), 0);
+  assert.equal((await see(t, id)).cancelled.outcome.label, 'Refunded');
+  assert.doesNotMatch(page('app/order.html') + page('app/book.html'), /nothing (was|has been) charged/i);
+});
+
+test('cancelled with the charge failed or waiting: no refund due, and no claim that nothing was taken', async () => {
+  for (const how of ['ops cancels', 'decline, no answer']) {
+    const t = setup();
+    if (how === 'ops cancels') {
+      t.s.behaviour.pm_1 = 'approve';
+      await op(t, status, (await place(t)).b.order_id, { status: 'cancelled' });
+    } else {
+      t.s.behaviour.pm_1 = 'decline';
+      t.s.next = [null, null, 'before'];
+      assert.match((await place(t)).b.error, /still checking.*will be returned/);
+    }
+    const { cancelled } = await see(t, only(t).id);
+    assert.equal(cancelled.outcome.amount, 'Being checked');
+    assert.doesNotMatch(JSON.stringify([cancelled.outcome, cancelled.note]), /refund due|nothing was charged/i);
+  }
+});
+
+test('fuel paid, reopened, walked back, cancelled by the customer: the fuel goes back too', async () => {
+  for (const [lost, label] of [[false, 'Fuel refunded'], [true, 'Fuel refund due']]) {
+    const t = setup();
+    const id = await ready(t);
+    await settle(t, id, 10);
+    for (const to of ['en_route', 'confirmed']) assert.equal((await op(t, status, id, { status: to, confirm: true })).s, 200);
+    t.q('UPDATE orders SET delivery_date = ? WHERE id = ?', TOMORROW, id);
+    if (lost) t.s.refundFails = 400;       // the fuel refund is the first one asked for
+    const { b } = await hit(cancel, t.env, { id, body: { expect_fee_cents: 0 } });
+    assert.equal(b.status, 'cancelled');
+    assert.equal(t.s.held(id), lost ? 5000 : 0);
+    assert.equal(b.order.cancelled.outcome.label, 'Refunded');
+    assert.deepEqual(b.order.cancelled.fuel.at(-1), { label, amount: '$50.00' });
+    assert.doesNotMatch(JSON.stringify(b.order), /No fuel was delivered/);
+  }
+});
+
+test('settled with keys off, reopened, keys on: it settles and is charged once', async () => {
+  for (const keyDay of [false, true]) {
+    const t = setup({ keys: {} });
+    const { order_id: id } = (await place(t)).b;
+    for (const to of ['confirmed', 'en_route']) await op(t, status, id, { status: to });
+    await settle(t, id, 10);
+    if (keyDay) t.q("UPDATE orders SET booking_payment_status = 'settled_outside', fuel_payment_status = 'settled_outside'");
+    assert.equal((await op(t, status, id, { status: 'en_route', confirm: true })).s, 200);
+    Object.assign(t.env, KEYS);
+    const r = await settle(t, id, 10);
+    assert.deepEqual([r.s, r.b.fuel_payment.state], [200, 'paid']);
+    assert.equal(t.s.held(id), 5000);
+    assert.equal(charges(t).length, 1);
+  }
+  // One that was never reopened is still left alone.
+  const t = setup({ keys: {} });
+  const { order_id: id } = (await place(t)).b;
+  t.q("UPDATE orders SET status = 'delivered', fuel_total_cents = 5000, settlement_method = 'card', fuel_payment_status = 'settled_outside'");
+  Object.assign(t.env, KEYS);
+  assert.equal((await settle(t, id, 12)).s, 409);
+  assert.equal((await op(t, status, id, { status: 'en_route', confirm: true })).s, 409);
+  assert.equal((await op(t, retryFuel, id)).b.fuel_payment.state, 'outside');
+  assert.equal(t.s.calls.length, 0);
+});
+
+test('a booking from before key day: no refund offered, no fee, and it says to call', async () => {
+  for (const late of [false, true]) {
+    const t = setup({ keys: {} });
+    const { order_id: id } = (await place(t, { tip_cents: 1000 })).b;
+    t.q("UPDATE orders SET booking_payment_status = 'not_required'");
+    assert.ok(!('note' in (await see(t, id)).cancellation), 'as before until the keys are in');
+    Object.assign(t.env, KEYS);
+    if (late) makeLate(t, id);
+    const says = (v) => {
+      assert.match(v.note, /wasn't charged through the app. Call or text us about any refund/);
+      assert.deepEqual([v.fee_cents, v.refund_cents, v.owed_cents], [0, 0, 0]);
+      assert.deepEqual(v.lines.map((l) => l.label), ['Booking total']);
+    };
+    says((await see(t, id)).cancellation);
+    const r = await hit(cancel, t.env, { id, body: { expect_fee_cents: 0 } });
+    assert.equal(r.s, 200);
+    says(r.b.order.cancelled);
+    assert.equal(t.s.calls.length, 0);
+  }
+});
+
+test('ops is told how the booking payment really stands', async () => {
+  const t = setup();
+  t.s.next = [null, 'before'];
+  const { b } = await place(t);
+  const state = async () => (await opsView(t, b.order_id)).booking_payment;
+  assert.equal((await state()).state, 'checking');
+  for (const [column, want] of [
+    ['paid', 'paid'], ['requires_action', 'checking'], ['failed', 'failed'], ['not_charged', 'not_charged'],
+    ['not_required', 'outside'], ['settled_outside', 'outside'], ['refunded', 'refunded'],
+  ]) {
+    t.q('UPDATE orders SET booking_payment_status = ?', column);
+    const s = await state();
+    assert.equal(s.state, want);
+    assert.equal(/already taken/.test(s.phrase), want === 'paid');
+  }
+  assert.ok(!('booking_payment' in await opsView({ ...t, env: { DB: t.DB } }, b.order_id)));
+});
+
+test('ops order address: the JSON the app saves, and the plain text of older orders', async () => {
+  const { addressText } = lift('ops/order.html', ['addressText']);
+  const t = setup();
+  const { b } = await place(t);
+  assert.equal(addressText(row(t, b.order_id).address_snapshot), 'Home · 1 Main St · Town, CA 91360');
+  for (const raw of ['1420 Lynn Rd, Newbury Park', '{broken', '123', '{}', null]) assert.equal(addressText(raw), raw);
+});
+
+test('every way of signing out clears a saved booking', () => {
+  for (const p of ['app/home.html', 'app/account.html', 'ops/index.html', 'ops/pricing.html', 'ops/availability.html']) {
+    const html = page(p);
+    const at = html.indexOf("sessionStorage.removeItem('fitzy.booking-draft')");
+    assert.ok(at > 0 && at < html.indexOf('/api/auth/logout'), p);
+  }
 });

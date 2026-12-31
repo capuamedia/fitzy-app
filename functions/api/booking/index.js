@@ -50,7 +50,7 @@ async function charged(env, userId, answer, status) {
     return json({
       error: `${payment.message} ${payment.nothing_charged
         ? 'This delivery was not booked, and nothing was charged.'
-        : 'This delivery was not booked.'}`,
+        : "This delivery was not booked. We're still checking the payment, and any amount taken will be returned."}`,
       payment_declined: true,
       needs_card: payment.needs_card,
     }, 402);

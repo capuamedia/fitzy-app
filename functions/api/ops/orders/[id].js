@@ -82,7 +82,7 @@ export async function onRequestGet({ request, env, params }) {
   const money = await orderMoney(env, order.id);
 
   return json({
-    ...(money ? { fuel_payment: money.fuel, payment_alerts: money.alerts } : {}),
+    ...(money ? { booking_payment: money.booking, fuel_payment: money.fuel, payment_alerts: money.alerts } : {}),
     order: {
       ...order,
       due_at_booking: centsToUsd(order.booking_total_cents),

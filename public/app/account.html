@@ -130,6 +130,7 @@ const el = (tag, cls, text) => {
 let saved = null;
 
 $('signout').addEventListener('click', async () => {
+  try { sessionStorage.removeItem('fitzy.booking-draft'); } catch { /* storage is off */ }
   try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* leaving anyway */ }
   location.replace('/app/');
 });

@@ -318,6 +318,7 @@ for (const id of ['len', 'slots']) $(id).addEventListener('input', renderDays);
 load();
 
 document.getElementById('signout')?.addEventListener('click', async () => {
+  try { sessionStorage.removeItem('fitzy.booking-draft'); } catch { /* storage is off */ }
   await fetch('/api/auth/logout', { method: 'POST' });
   location.href = '/ops/login.html';
 });

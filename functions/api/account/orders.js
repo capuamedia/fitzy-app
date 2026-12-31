@@ -14,7 +14,8 @@ import {
   json, fail, currentUser, serviceDate, centsToUsd, millsToUsd, DAY_NAMES,
 } from '../../_shared/lib.js';
 import { LIVE_ORDER_STATUSES } from '../../_shared/profile.js';
-import { bookingNeverCharged } from '../../_shared/order-payments.js';
+import { paymentsReady } from '../../_shared/stripe.js';
+import { chargeState } from '../../_shared/order-payments.js';
 
 export const STATUS_LABELS = {
   // Shorter than the ops wording on purpose: this sits in a chip next to
@@ -103,6 +104,7 @@ export async function onRequestGet({ request, env }) {
   }
 
   const today = serviceDate();
+  const payments = paymentsReady(env);
 
   const orders = results.map((o) => {
     const lines = linesByOrder.get(o.id) ?? [];
@@ -140,7 +142,7 @@ export async function onRequestGet({ request, env }) {
         tip: o.tip_cents ? centsToUsd(o.tip_cents) : null,
         // A fee worked out for a booking that turned out never to have been
         // charged was not taken, so it is not shown as if it had been.
-        cancellation_fee: o.cancellation_fee_cents && !bookingNeverCharged(o)
+        cancellation_fee: o.cancellation_fee_cents && !['never', 'outside'].includes(chargeState(o, { payments }))
           ? centsToUsd(o.cancellation_fee_cents) : null,
         grand_total: o.fuel_total_cents == null
           ? null

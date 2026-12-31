@@ -602,15 +602,33 @@ function stepReview(host) {
 
 const STRIPE_JS = 'https://js.stripe.com/endive/stripe.js';
 let pay = { enabled: false };   // /api/payments/config, once it arrives
-let attempt = null;             // { body, key } for the Confirm being tried
+let attempt = null;             // { text, key } for the Confirm being tried
 
 /* One key per booking being made. Pressing Confirm again after an answer was
    lost sends the same key, and the server gives back the same booking. A
    change to anything in it is a different booking and gets a new one. */
-function keyFor(body) {
-  const text = JSON.stringify(body);
-  if (attempt?.text !== text) attempt = { text, key: crypto.randomUUID() };
+function keyFor(text) {
+  if (attempt?.text !== text) attempt = { text, key: newKey() };
   return attempt.key;
+}
+
+/* Not crypto.randomUUID(): it is missing on plain HTTP and on older phones. */
+function newKey() {
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* Whether payments are on, asked once and again only if that got no answer.
+   Booking does not depend on it, so it is never waited on for long. */
+let payAsked = null;
+function askPay() {
+  payAsked ??= fetch('/api/payments/config')
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null)
+    .then((c) => { if (c) pay = c; else payAsked = null; });
+  return Promise.race([payAsked, new Promise((r) => { setTimeout(r, 4000); })]);
 }
 
 function payBox(title, text, ...actions) {
@@ -688,8 +706,8 @@ function holdScreen(orderId) {
   const see = el('button', 'btn btn--secondary', 'See this booking');
   see.type = 'button';
   see.addEventListener('click', () => seeOrder(orderId));
-  payBox("Your bank hasn't approved this payment",
-    "Your time is held, but the booking isn't paid yet.", again, see);
+  payBox("We couldn't confirm the approval",
+    "Your time is held. If you approved the payment, trying again will find it. You won't be charged twice.", again, see);
 }
 
 /* The bank's own screen, drawn by Stripe over this page. */
@@ -733,7 +751,8 @@ $('back').addEventListener('click', (e) => {
   render();
 });
 
-function postBooking() {
+async function postBooking() {
+  await askPay();
   const body = {
     location_id: state.location_id,
     vehicle_ids: state.vehicle_ids,
@@ -749,7 +768,8 @@ function postBooking() {
   return fetch('/api/booking', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...body, booking_key: keyFor(body) }),
+    // The key means something only when there is a card to charge.
+    body: JSON.stringify(pay.enabled ? { ...body, booking_key: keyFor(JSON.stringify(body)) } : body),
   });
 }
 
@@ -823,10 +843,7 @@ const [meRes, locRes, vehRes, availRes] = await Promise.all([
 ]);
 
 // Not waited for: booking works without it, and only a card needs it.
-fetch('/api/payments/config')
-  .then((r) => (r.ok ? r.json() : null))
-  .then((c) => { if (c) pay = c; })
-  .catch(() => {});
+askPay();
 
 if (!meRes.ok) location.replace('/app/');
 else {

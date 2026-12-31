@@ -74,10 +74,20 @@ function card(title) {
   return c;
 }
 
+/* The app saves the address as JSON. Older orders hold a plain string. */
+function addressText(raw) {
+  let a = null;
+  try { a = JSON.parse(raw); } catch { /* plain text */ }
+  if (!a || typeof a !== 'object') return raw;
+  const street = [a.address_line1, a.address_line2].filter(Boolean).join(', ');
+  const city = [a.city, [a.state, a.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  return [a.label, street, city].filter(Boolean).join(' · ') || raw;
+}
+
 function renderWhere(o) {
   const c = card('Where');
   c.append(el('div', 'ops-order__who', `${o.first_name} ${o.last_name}`));
-  c.append(el('div', 'ops-order__where', o.address_snapshot));
+  c.append(el('div', 'ops-order__where', addressText(o.address_snapshot)));
 
   const bits = el('div', 'ops-order__meta');
 
@@ -230,8 +240,8 @@ function renderFillUp(data) {
   form.append(sum);
 
   const note = el('p', 'ops-field__hint',
-    (data.payment_alerts ?? []).some((a) => a.reason === 'booking_unpaid')
-      ? `Charged separately from the ${data.order.due_at_booking} booking, which is not paid.`
+    data.booking_payment?.state === 'none' ? 'Fuel is the only charge: nothing was due at booking.'
+      : data.booking_payment ? `Charged separately from the ${data.order.due_at_booking} ${data.booking_payment.phrase}.`
       : `Charged separately from the ${data.order.due_at_booking} already taken at booking.`);
   form.append(note);
 
@@ -298,8 +308,7 @@ function renderSettled(data) {
 
   const split = el('div');
   split.style.cssText = 'margin-top:14px;display:flex;flex-direction:column;gap:6px';
-  const unpaid = (data.payment_alerts ?? []).some((a) => a.reason === 'booking_unpaid');
-  split.append(lineRow(unpaid ? 'Booking, not paid' : 'Charged at booking', o.due_at_booking));
+  split.append(lineRow(data.booking_payment?.label ?? 'Charged at booking', o.due_at_booking));
   split.append(lineRow('Fuel after delivery', o.fuel_total ?? '—'));
   split.append(el('p', 'ops-field__hint',
     `Settled by ${o.settlement_method === 'mixed' ? 'card at booking, cash for fuel'

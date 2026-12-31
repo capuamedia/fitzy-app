@@ -1,4 +1,4 @@
-# Payments: merged, switched off, NOT ready for live keys
+# Payments: switched off, NOT ready for live keys
 
 Last updated 2026-12-31.
 
@@ -8,7 +8,21 @@ nothing until real Stripe keys are set. With keys absent, placeholder or mismatc
 makes no request to Stripe, writes no payment row, and the webhook answers 503. Three
 independent reviews have each re-checked that.
 
-It is **not wired** into booking, delivery settlement, cancellation or membership.
+**Wired, and off until keys are set:**
+
+- Booking: a card is needed when there is something to pay, and the total is charged.
+- Delivery: settling, correcting, switching to cash, reopening, closing as no access,
+  and an owner-only retry.
+- Customer cancel: the refund, any fuel already paid, and the late fee on a covered visit.
+- The attention list on the ops queue, and payment states on the ops order screen.
+
+**Not wired:**
+
+- Membership: join, cancel and resume.
+- The refund when ops cancels an order. It shows on the attention list instead.
+- Resuming a bank approval after leaving the booking page. The order screen tells the
+  customer to call or text.
+
 **No Stripe key of any kind goes on the production database yet.**
 
 ## Where it stands after three review rounds
@@ -53,7 +67,7 @@ already has conflicting rows; production should have none
 
 ## Before test keys (non-production database only)
 
-- Booking, delivery settlement and customer cancel may be wired and tried in Stripe
+- Booking, delivery settlement and customer cancel are wired and can be tried in Stripe
   test mode now. Membership and ops cancel stay unwired until items 1–3 and 5 are
   fixed and reviewed.
 - A thrown error from a charge function means "outcome unknown", never "failed": a
@@ -67,10 +81,15 @@ already has conflicting rows; production should have none
   is likely a small separate Worker. Budget: up to ~860 D1 queries and ~160 Stripe
   requests per run at the default limit of 20 rows; the Workers Free plan allows 50
   subrequests per invocation, so use a paid plan or a lower limit.
-- `paymentsNeedingAttention` shown in ops, hidden until key day (it lists unpaid
+- Done: `paymentsNeedingAttention` is shown in ops, hidden until key day (it lists unpaid
   orders before then).
 - The key-day SQL in `docs/payments.md` run, and decisions made on bookings already on
   the calendar and existing members.
+- On key day, pause settling during the switch and rerun the key-day SQL before anyone
+  uses ops. A delivery settled between the SQL and the keys going live reads as unpaid,
+  and Retry would charge the card for fuel that was already paid for.
+- A delivery reopened before the switch and settled after it is billed in full as a new
+  settlement. If the customer had already paid, settle it as cash.
 - Attorney wording in place for charging the saved card after delivery and for
   automatic renewal.
 

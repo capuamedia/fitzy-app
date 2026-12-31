@@ -21,7 +21,7 @@
 
 import { json, fail, requireOwner, fuelLineCents, centsToUsd, effectiveRates } from '../../../../_shared/lib.js';
 import {
-  fuelIsQuiet, fuelBusyMessage, settleFuel, orderMoney,
+  fuelIsQuiet, startFuelAfresh, fuelBusyMessage, settleFuel, orderMoney,
 } from '../../../../_shared/order-payments.js';
 
 // A fill above this multiple of the tank's capacity is treated as suspect.
@@ -173,7 +173,7 @@ export async function onRequestPost({ request, env, params }) {
         `UPDATE orders
             SET fuel_total_cents = ?,
                 fuel_rate_source_date = ?,
-                settlement_method = ?,
+                settlement_method = ?, ${startFuelAfresh(env)}
                 status = CASE WHEN status = 'delivered' THEN status ELSE 'delivered' END,
                 delivered_at = COALESCE(delivered_at, datetime('now'))
           WHERE id = ? AND status = ? AND ${quiet}`
