@@ -6,6 +6,7 @@
  */
 
 import { json, fail, currentUser } from '../../../_shared/lib.js';
+import { paymentsReady } from '../../../_shared/stripe.js';
 import { loadOrder, orderSettings, orderView } from '../../../_shared/orders.js';
 
 export async function onRequestGet({ request, env, params }) {
@@ -16,5 +17,7 @@ export async function onRequestGet({ request, env, params }) {
   if (!order) return fail('Order not found', 404);
 
   const settings = await orderSettings(env.DB);
-  return json({ order: await orderView(env.DB, order, settings) });
+  return json({
+    order: await orderView(env.DB, order, settings, new Date(), { payments: paymentsReady(env) }),
+  });
 }

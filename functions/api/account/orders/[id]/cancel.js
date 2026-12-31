@@ -14,6 +14,8 @@
  */
 
 import { json, fail, currentUser } from '../../../../_shared/lib.js';
+import { paymentsReady } from '../../../../_shared/stripe.js';
+import { bookingUnpaid } from '../../../../_shared/order-payments.js';
 import {
   CANCELLABLE_STATUSES, loadOrder, orderSettings, orderView, cancellationView,
   windowPassed, windowPassedMessage, settleCancellation,
@@ -41,16 +43,18 @@ export async function onRequestPost({ request, env, params }) {
   // One clock reading for the whole request, so the window check and the fee
   // cannot land on different sides of a minute.
   const now = new Date();
+  const payments = paymentsReady(env);
 
   const refuse = async (row, message) => json({
     error: message ?? REFUSALS[row.status] ?? "This delivery can't be cancelled.",
-    order: await orderView(env.DB, row, settings, now),
+    order: await orderView(env.DB, row, settings, now, { payments }),
   }, 409);
 
   if (!CANCELLABLE_STATUSES.includes(order.status)) return refuse(order);
   if (windowPassed(order, now)) return refuse(order, windowPassedMessage(settings));
 
-  const terms = cancellationView(order, settings, now);
+  const terms = cancellationView(order, settings, now, { payments });
+  const unpaid = bookingUnpaid(order);
 
   const unseenFee = body.expect_fee_cents == null
     ? terms.fee_cents > 0
@@ -68,7 +72,8 @@ export async function onRequestPost({ request, env, params }) {
   const reason = String(body.reason ?? '').trim().replace(/\s+/g, ' ').slice(0, 200) || null;
 
   // The status is checked again inside the write. Between the read above and
-  // here, ops may have marked this order en route.
+  // here, ops may have marked this order en route. So is an unpaid booking
+  // still being unpaid: once it is paid, the cancellation has terms.
   const open = CANCELLABLE_STATUSES.map(() => '?').join(',');
   const res = await env.DB
     .prepare(
@@ -80,7 +85,8 @@ export async function onRequestPost({ request, env, params }) {
               cancellation_owed_cents = ?,
               refund_status = ?,
               cancellation_reason = ?
-        WHERE id = ? AND user_id = ? AND status IN (${open})`
+        WHERE id = ? AND user_id = ? AND status IN (${open})
+          ${unpaid ? "AND booking_payment_status IN ('failed', 'requires_action')" : ''}`
     )
     .bind(
       terms.fee_cents, terms.refund_cents, terms.owed_cents, terms.refund_status, reason,
@@ -88,18 +94,20 @@ export async function onRequestPost({ request, env, params }) {
     )
     .run();
 
-  if (!res.meta.changes) return refuse(await loadOrder(env.DB, user.id, order.id));
+  if (!res.meta.changes) {
+    const moved = await loadOrder(env.DB, user.id, order.id);
+    if (!CANCELLABLE_STATUSES.includes(moved.status)) return refuse(moved);
+    return json({
+      error: 'Your booking payment just went through, so the cancellation terms changed. Please check them and try again.',
+      terms_changed: true,
+      cancellation: cancellationView(moved, settings, now, { payments }),
+    }, 409);
+  }
 
   // The cancellation stands whatever happens to the money. If this throws,
   // the row keeps the status written above and the refund is still owed.
   try {
-    const settled = await settleCancellation(env, order, terms);
-    if (settled.refund_status !== terms.refund_status) {
-      await env.DB
-        .prepare(`UPDATE orders SET refund_status = ? WHERE id = ? AND user_id = ? AND status = 'cancelled'`)
-        .bind(settled.refund_status, order.id, user.id)
-        .run();
-    }
+    await settleCancellation(env, order.id);
   } catch (e) {
     console.error('cancellation settlement failed', order.id, e);
   }
@@ -109,6 +117,6 @@ export async function onRequestPost({ request, env, params }) {
     ok: true,
     status: after.status,
     cancellation: terms,
-    order: await orderView(env.DB, after, settings, now),
+    order: await orderView(env.DB, after, settings, now, { payments }),
   });
 }

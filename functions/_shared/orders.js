@@ -13,6 +13,7 @@ import {
 } from './lib.js';
 import { SETTING_KEYS, cancellationTerms, chargeLines } from './booking.js';
 import { gradeLabel, LIVE_ORDER_STATUSES } from './profile.js';
+import { bookingUnpaid, bookingNeverCharged, settleCancelledBooking } from './order-payments.js';
 import {
   STATUS_LABELS, readableDate, readableTime,
 } from '../api/account/orders.js';
@@ -26,7 +27,8 @@ export const orderSettings = (db) => getSettings(db, [...SETTING_KEYS, 'support_
 export function loadOrder(db, userId, orderId) {
   return db
     .prepare(
-      `SELECT o.*, z.name AS zone_name, z.per_visit_cents, z.monthly_price_cents
+      `SELECT o.*, z.name AS zone_name, z.per_visit_cents, z.monthly_price_cents,
+              (SELECT u.stripe_payment_method_id IS NOT NULL FROM users u WHERE u.id = o.user_id) AS has_card
          FROM orders o JOIN zones z ON z.id = o.zone_id
         WHERE o.id = ? AND o.user_id = ?`
     )
@@ -187,6 +189,16 @@ function amountsFrom(order, { fee_cents: fee, tip_refunded: tipRefunded }) {
 }
 
 /**
+ * The amounts for a booking whose charge never went through. There is no
+ * payment to take a fee from or to return, so neither is mentioned;
+ * moneyView() says that nothing was charged. If it turns out to have been
+ * charged after all, every cent goes back.
+ */
+const unpaidAmounts = (order) => ({
+  fee_cents: 0, refund_cents: order.booking_total_cents, owed_cents: 0, refund_status: 'not_applicable',
+});
+
+/**
  * The window came and went and the order was never worked.
  *
  * Charging a late-cancellation fee for a visit that did not happen would be
@@ -212,7 +224,7 @@ export function windowPassedMessage(settings) {
 }
 
 /** What cancelling costs right now, or null if it cannot be done here. */
-export function cancellationView(order, settings, now = new Date()) {
+export function cancellationView(order, settings, now = new Date(), { payments = false } = {}) {
   if (!CANCELLABLE_STATUSES.includes(order.status) || windowPassed(order, now)) return null;
   const terms = cancellationTerms(order, settings, now);
 
@@ -220,8 +232,15 @@ export function cancellationView(order, settings, now = new Date()) {
   // so neither does the time we print.
   const cutoffAt = Math.max(0, toMinutes(order.window_start) - terms.cutoff_minutes);
 
+  const amounts = bookingUnpaid(order) ? unpaidAmounts(order) : amountsFrom(order, terms);
+  // Matches settleCancelledBooking: the fee goes on the card only when the
+  // booking was paid or had nothing to pay. Less than 50 cents is let go.
+  const onCard = payments && order.has_card && amounts.owed_cents >= 50
+    && (order.booking_total_cents === 0 || PAID.includes(order.booking_payment_status));
+
   return {
-    ...moneyView(order, amountsFrom(order, terms)),
+    ...moneyView(order, amounts),
+    ...(onCard ? { owed_on_card: true } : {}),
     inside_cutoff: terms.inside_cutoff,
     // Named before it applies, so the free case can say what it turns into.
     late_fee: centsToUsd(asInt(settings.cancellation_fee_cents, 2500)),
@@ -240,6 +259,9 @@ export function cancellationView(order, settings, now = new Date()) {
 function cancelledView(order, settings, today, lateFee) {
   if (order.status !== 'cancelled') return null;
   const fee = order.cancellation_fee_cents;
+  if (bookingNeverCharged(order) && !lateFee?.captured) {
+    return { at: stampLabel(order.cancelled_at, today), ...moneyView(order, unpaidAmounts(order)) };
+  }
   const stored = order.cancellation_refund_cents !== null && order.cancellation_owed_cents !== null;
   const amounts = stored
     ? {
@@ -258,20 +280,17 @@ function cancelledView(order, settings, today, lateFee) {
 }
 
 /**
- * PAYMENTS SEAM — the one place a cancellation refund will be issued.
+ * Move the money for an order its customer has just cancelled: return
+ * `cancellation_refund_cents`, and collect a late fee the booking did not
+ * cover. Does nothing until payments are on.
  *
- * Payments are not wired, so this moves no money and calls nothing: it hands
- * back the status the order already has. When Stripe is connected:
- *   - refund `money.refund_cents` against order.stripe_booking_pi
- *   - collect `money.owed_cents` from the card on file, when it is not zero
- *   - return { refund_status: 'issued' } or { refund_status: 'failed' }
- * The caller stores what this returns. Use the order id as the idempotency
- * key. It runs after the cancellation is committed, so a failure here has to
- * be retried, not used to un-cancel.
+ * Call it after the cancellation is committed. It can throw or get no answer
+ * from Stripe, and neither un-cancels anything: the amounts are on the order,
+ * and what is unfinished is found and finished from there. `refund_status`
+ * is written along the way, so read the order again afterwards and show what
+ * it says. Safe to call again.
  */
-export async function settleCancellation(env, order, money) {
-  return { refund_status: money.refund_status };
-}
+export const settleCancellation = (env, orderId) => settleCancelledBooking(env, orderId);
 
 /* ----------------------------------------------------------- membership -- */
 
@@ -393,7 +412,32 @@ function bookingTitle(order) {
   return 'Booking charges';
 }
 
-export async function orderView(db, order, settings, now = new Date()) {
+/**
+ * What the customer has to know about a booking payment that is not settled.
+ * Null when it is, or when there is nothing to pay.
+ */
+function bookingPaymentNote(order, payments) {
+  if (!LIVE_ORDER_STATUSES.includes(order.status)) return null;
+  const phone = 'call or text us';
+  switch (order.booking_payment_status) {
+    case 'requires_action':
+      return { state: 'needs_approval', title: "Your bank hasn't approved this payment",
+        text: `Your time is held, but the booking isn't paid. Please ${phone} and we'll sort it out.` };
+    case 'failed':
+      return { state: 'failed', title: "Your booking payment didn't go through",
+        text: `Your time is held, but the booking isn't paid. Please check your card, then ${phone}.` };
+    case 'not_charged':
+      // Payments are on and nothing is recorded, so we lost track part way.
+      if (!payments || order.booking_total_cents < 50) return null;
+      // falls through
+    case 'processing':
+      return { state: 'confirming', title: "We're confirming your payment",
+        text: "You're booked. We haven't heard back about the payment yet, so there's no need to pay again." };
+    default: return null;
+  }
+}
+
+export async function orderView(db, order, settings, now = new Date(), { payments = false } = {}) {
   const today = serviceDate(now);
   const settled = order.status === 'delivered' && order.fuel_total_cents !== null;
 
@@ -490,6 +534,7 @@ export async function orderView(db, order, settings, now = new Date()) {
   }, {});
 
   const live = LIVE_ORDER_STATUSES.includes(order.status);
+  const payment = bookingPaymentNote(order, payments);
   const fuel = settled
     ? {
         state: 'settled',
@@ -530,11 +575,12 @@ export async function orderView(db, order, settings, now = new Date()) {
         title: bookingTitle(order),
         lines: booked.now,
         total: booked.now_total,
+        ...(payment ? { payment } : {}),
       },
       fuel,
       grand_total: settled ? centsToUsd(order.booking_total_cents + order.fuel_total_cents) : null,
     },
-    cancellation: cancellationView(order, settings, now),
+    cancellation: cancellationView(order, settings, now, { payments }),
     window_passed: windowPassed(order, now) ? windowPassedMessage(settings) : null,
     cancelled: cancelledView(order, settings, today, lateFee),
     membership_pitch: await membershipPitch(db, order),

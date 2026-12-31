@@ -230,7 +230,9 @@ function renderFillUp(data) {
   form.append(sum);
 
   const note = el('p', 'ops-field__hint',
-    `Charged separately from the ${data.order.due_at_booking} already taken at booking.`);
+    (data.payment_alerts ?? []).some((a) => a.reason === 'booking_unpaid')
+      ? `Charged separately from the ${data.order.due_at_booking} booking, which is not paid.`
+      : `Charged separately from the ${data.order.due_at_booking} already taken at booking.`);
   form.append(note);
 
   // Settlement
@@ -296,13 +298,54 @@ function renderSettled(data) {
 
   const split = el('div');
   split.style.cssText = 'margin-top:14px;display:flex;flex-direction:column;gap:6px';
-  split.append(lineRow('Charged at booking', o.due_at_booking));
+  const unpaid = (data.payment_alerts ?? []).some((a) => a.reason === 'booking_unpaid');
+  split.append(lineRow(unpaid ? 'Booking, not paid' : 'Charged at booking', o.due_at_booking));
   split.append(lineRow('Fuel after delivery', o.fuel_total ?? '—'));
   split.append(el('p', 'ops-field__hint',
     `Settled by ${o.settlement_method === 'mixed' ? 'card at booking, cash for fuel'
       : o.settlement_method === 'cash' ? 'cash' : 'card on file'}. Two separate charges.`));
   c.append(split);
   return c;
+}
+
+/* Whether the fuel is paid. Only there once card payments are on, and what
+   it says is worked out by the server from the money itself. */
+function renderFuelPayment(f) {
+  const c = card('Fuel payment');
+  const bad = ['failed', 'unpaid', 'refund_due'].includes(f.state);
+  const box = el('div', bad ? 'ops-alert ops-alert--stop' : f.state === 'paid' ? '' : 'ops-alert');
+  box.style.marginTop = '8px';
+  const w = el('div');
+  w.append(el('div', 'ops-alert__title', f.title));
+  if (f.detail) w.append(el('div', 'ops-alert__body', f.detail));
+  box.append(w);
+  c.append(box);
+  if (f.retry) {
+    const b = el('button', 'btn btn--primary', f.retry);
+    b.type = 'button';
+    b.style.marginTop = '12px';
+    b.addEventListener('click', () => retryFuel(b));
+    c.append(b);
+  }
+  return c;
+}
+
+async function retryFuel(btn) {
+  btn.disabled = true;
+  btn.textContent = 'Working…';
+  let said;
+  try {
+    const res = await fetch(`/api/ops/orders/${encodeURIComponent(id)}/fuel-charge`, { method: 'POST' });
+    const data = await res.json();
+    said = data.ok ? null : [data.outcome_unknown ? 'warn' : 'stop',
+      data.outcome_unknown ? 'Not confirmed yet' : 'Fuel still not settled',
+      // A refusal is worded for the cardholder. The panel says it for ops.
+      data.fuel_payment?.state === 'failed' ? 'See Fuel payment below.' : data.error];
+  } catch {
+    said = ['warn', "We couldn't reach the server", 'It may have gone through. What is below was read again just now.'];
+  }
+  try { await load(); } catch { btn.disabled = false; btn.textContent = 'Try again'; }
+  if (said) showAlert(...said);
 }
 
 function lineRow(k, v) {
@@ -472,7 +515,12 @@ async function load() {
     showAlert('warn', 'No meter photo', 'The receipt promises one on every fill.');
   }
 
+  for (const a of state.payment_alerts ?? []) {
+    showAlert('stop', a.amount ? `${a.title}: ${a.amount}` : a.title, a.action);
+  }
+
   detail.append(renderStatus(state));
+  if (state.fuel_payment) detail.append(renderFuelPayment(state.fuel_payment));
   detail.append(renderWhere(o));
   if (settled) detail.append(renderSettled(state));
   else if (['en_route', 'delivered'].includes(o.status)) detail.append(renderFillUp(state));

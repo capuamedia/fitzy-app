@@ -14,6 +14,7 @@ import {
   json, fail, currentUser, serviceDate, centsToUsd, millsToUsd, DAY_NAMES,
 } from '../../_shared/lib.js';
 import { LIVE_ORDER_STATUSES } from '../../_shared/profile.js';
+import { bookingNeverCharged } from '../../_shared/order-payments.js';
 
 export const STATUS_LABELS = {
   // Shorter than the ops wording on purpose: this sits in a chip next to
@@ -137,7 +138,10 @@ export async function onRequestGet({ request, env }) {
         // zero that looks like a total.
         fuel_total: o.fuel_total_cents == null ? null : centsToUsd(o.fuel_total_cents),
         tip: o.tip_cents ? centsToUsd(o.tip_cents) : null,
-        cancellation_fee: o.cancellation_fee_cents ? centsToUsd(o.cancellation_fee_cents) : null,
+        // A fee worked out for a booking that turned out never to have been
+        // charged was not taken, so it is not shown as if it had been.
+        cancellation_fee: o.cancellation_fee_cents && !bookingNeverCharged(o)
+          ? centsToUsd(o.cancellation_fee_cents) : null,
         grand_total: o.fuel_total_cents == null
           ? null
           : centsToUsd(o.booking_total_cents + o.fuel_total_cents),

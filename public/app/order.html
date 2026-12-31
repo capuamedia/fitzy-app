@@ -201,6 +201,24 @@ function chargesCard() {
   return c;
 }
 
+/* The booking is on the schedule and its payment is not settled. */
+const paymentWarn = () => {
+  const p = order.charges.booking.payment;
+  if (!p) return null;
+  const w = warn(p.title, p.text, p.state === 'confirming' ? '' : 'warn--fee');
+  if (p.state !== 'confirming') {
+    const row = el('div', 'contact-row');
+    if (p.state === 'failed') {
+      const a = el('a', 'textlink', 'Check my card');
+      a.href = '/app/payment.html';
+      row.append(a);
+    }
+    if (order.support_phone) row.append(contactLink('Text'));
+    w.append(row);
+  }
+  return w;
+};
+
 const fuelWarn = () => warn(order.charges.fuel.title, order.charges.fuel.note);
 
 const doorWarn = () => warn(
@@ -231,7 +249,11 @@ function viewNew() {
   drop.src = '/assets/droplet.png';
   drop.alt = '';
   mark.append(drop);
-  done.append(mark, heading("You're on the schedule", 'done__title'),
+  // Unpaid is not a success moment, so it does not get to look like one.
+  const unpaid = ['needs_approval', 'failed'].includes(order.charges.booking.payment?.state);
+  if (unpaid) done.append(heading('Not paid yet', 'done__title'),
+    el('p', 'done__body', `${order.date_label}, ${order.window}. We're holding this time for you.`));
+  else done.append(mark, heading("You're on the schedule", 'done__title'),
     el('p', 'done__body', `${order.date_label}, ${order.window}. That's everything we need from you for now.`));
   if (order.invoice_number) done.append(el('div', 'label', `Order ${order.invoice_number}`));
 
@@ -249,12 +271,14 @@ function viewNew() {
   track.addEventListener('click', () => { fresh = false; render(); });
 
   const c = order.cancellation;
-  const policy = warn('Change of plans?', c.inside_cutoff
+  const policy = warn('Change of plans?', unpaid ? 'You can cancel this from your order. Nothing has been charged.'
+    : c.inside_cutoff
     ? `Free cancellation ended at ${c.cutoff_label}. Cancelling now has a ${c.fee} fee.`
     : `Cancel free until ${c.cutoff_label}. After that there's a ${c.late_fee} fee.`);
 
   return [
     done,
+    paymentWarn(),
     doorWarn(),
     next,
     whereCard(),
@@ -301,6 +325,7 @@ function viewLive() {
   const out = [
     statusBar(order.window_passed ? 'This window has passed.' : LIVE_COPY[order.status]),
     order.window_passed ? passedWarn() : null,
+    paymentWarn(),
     whenCard(order.window_passed ? 'Your window was' : 'Your window'),
     timelineCard(),
     order.window_passed ? null : doorWarn(),
@@ -520,7 +545,11 @@ function viewCancel() {
 
   let outcome;
   if (c.owed_cents) {
-    outcome = `The fee is more than your booking total, so ${c.owed} would be due.`;
+    outcome = c.owed_on_card
+      ? `The fee is more than your booking total, so ${c.owed} will be charged to your card.`
+      : `The fee is more than your booking total, so ${c.owed} would be due.`;
+  } else if (c.refund_cents && c.refund_status === 'not_applicable') {
+    outcome = "Your booking payment hasn't gone through, so there is nothing to refund.";
   } else if (c.refund_cents) {
     outcome = c.fee_cents
       ? `The fee comes out of your booking total, and ${c.refund} would be due back to you.`
@@ -529,7 +558,7 @@ function viewCancel() {
   if (order.is_member_visit) outcome += ' The visit goes back on your plan.';
   out.push(warn(c.fee_cents ? `This has a ${c.fee} fee` : 'No cancellation fee', outcome, c.fee_cents ? 'warn--fee' : ''));
   out.push(card(...moneyLines(c)));
-  out.push(el('p', 'help', `Free cancellation ${c.inside_cutoff ? 'ended' : 'ends'} at ${c.cutoff_label}.`));
+  if (c.refund_status !== 'not_applicable' || c.fee_cents || !c.refund_cents) out.push(el('p', 'help', `Free cancellation ${c.inside_cutoff ? 'ended' : 'ends'} at ${c.cutoff_label}.`));
 
   const set = el('fieldset', 'reasons');
   set.append(el('legend', 'label label--ink', 'Why are you cancelling? (optional)'));

@@ -20,8 +20,43 @@ import {
 } from '../../_shared/booking.js';
 import { resolveSelection } from './quote.js';
 import { closeEndedMemberships } from '../../_shared/membership.js';
+import { paymentsReady } from '../../_shared/stripe.js';
+import { payForBooking } from '../../_shared/order-payments.js';
 
 const MAX_TIP_CENTS = 20000;
+
+/**
+ * The order id for one press of Confirm, from the key the page made for it.
+ *
+ * A double tap, or a second try after the answer was lost, comes with the
+ * same key and so lands on the same row instead of booking and charging
+ * twice. The user id is part of it, so a key only ever finds their own order.
+ */
+async function orderIdFor(userId, key) {
+  const bytes = new TextEncoder().encode(`booking:${userId}:${key}`);
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  const hex = [...hash.slice(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+}
+
+/**
+ * Charge the booking and answer with where that left it. `answer` is the
+ * response for a booking that stands; with payments off it goes out as is.
+ */
+async function charged(env, userId, answer, status) {
+  const payment = await payForBooking(env, answer.order_id, userId);
+  if (!payment) return json(answer, status);
+  if (payment.state === 'declined') {
+    return json({
+      error: `${payment.message} ${payment.nothing_charged
+        ? 'This delivery was not booked, and nothing was charged.'
+        : 'This delivery was not booked.'}`,
+      payment_declined: true,
+      needs_card: payment.needs_card,
+    }, 402);
+  }
+  return json({ ...answer, payment }, status);
+}
 
 export async function onRequestPost({ request, env }) {
   const user = await currentUser(request, env.DB);
@@ -49,6 +84,27 @@ export async function onRequestPost({ request, env }) {
   const picked = await resolveSelection(env.DB, user.id, body);
   if (picked.error) return fail(picked.error);
 
+  // The same press of Confirm, arriving again. Checked before the slot,
+  // which the first one may have filled.
+  const key = paymentsReady(env) && /^[A-Za-z0-9-]{16,64}$/.test(body.booking_key ?? '')
+    ? body.booking_key : null;
+  const orderId = key ? await orderIdFor(user.id, key) : newId();
+  const repeat = async () => {
+    const o = key && await env.DB
+      .prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?')
+      .bind(orderId, user.id)
+      .first();
+    return o ? charged(env, user.id, {
+      ok: true,
+      order_id: o.id,
+      delivery_date: o.delivery_date,
+      window: { start: o.window_start, end: o.window_end },
+      total: centsToUsd(o.booking_total_cents),
+    }, 200) : null;
+  };
+  const before = await repeat();
+  if (before) return before;
+
   /* --- the slot ----------------------------------------------------- */
 
   const date = String(body.delivery_date ?? '');
@@ -70,6 +126,8 @@ export async function onRequestPost({ request, env }) {
   const slot = day.windows.find((w) => w.start === start);
   if (!slot) return fail('That time window is not one we offer.');
   if (!slot.available) {
+    const mine = await repeat();
+    if (mine) return mine;
     // Say which of the two it is. "Unavailable" sends someone to a
     // different day when the real answer might be "pick a later window".
     return fail(
@@ -111,10 +169,16 @@ export async function onRequestPost({ request, env }) {
     }, 409);
   }
 
+  // Before anything is written: with a charge to make and no card to make it
+  // on, the booking would only have to be undone.
+  if (paymentsReady(env) && price.booking_total_cents > 0
+      && !(user.stripe_customer_id && user.stripe_payment_method_id)) {
+    return json({ error: 'Add a card to finish booking. Nothing has been booked yet.', needs_card: true }, 402);
+  }
+
   /* --- write -------------------------------------------------------- */
 
   const loc = picked.location;
-  const orderId = newId();
 
   // Snapshots, not references. The customer can edit or remove the saved
   // address and vehicles afterwards; the order has to keep saying where
@@ -207,8 +271,18 @@ export async function onRequestPost({ request, env }) {
     );
   }
 
-  const written = await env.DB.batch(statements);
+  let written;
+  try {
+    written = await env.DB.batch(statements);
+  } catch (e) {
+    // The same press got here first and has the id.
+    const mine = /UNIQUE/i.test(String(e?.message)) ? await repeat() : null;
+    if (mine) return mine;
+    throw e;
+  }
   if (!written[0]?.meta?.changes) {
+    const mine = await repeat();
+    if (mine) return mine;
     // Someone else took the slot or the visit between the checks and the
     // write. Nothing was written; send the customer back to look again.
     const fresh = await windowsForDate(env.DB, date, settings);
@@ -221,7 +295,7 @@ export async function onRequestPost({ request, env }) {
     );
   }
 
-  return json({
+  return charged(env, user.id, {
     ok: true,
     order_id: orderId,
     delivery_date: date,
