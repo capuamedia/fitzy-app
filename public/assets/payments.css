@@ -1,0 +1,14 @@
+/* ==========================================================================
+   Fitzy — payment method screen
+   Load after fitzy.css and app.css.
+   ========================================================================== */
+
+.paycard { display: flex; align-items: center; gap: 14px; }
+.paycard__main { flex: 1; min-width: 0; }
+.paycard__name { font-size: 17px; font-weight: 700; color: var(--navy-ink); margin-top: 4px; }
+
+/* When money moves: now above, later below, on the same cool surface the
+   booking review uses for fuel. */
+.paywhen { display: flex; flex-direction: column; gap: 2px; font-size: 14px; line-height: 1.45; }
+.paywhen strong { color: var(--navy-ink); }
+.paywhen--later { background: var(--later); }

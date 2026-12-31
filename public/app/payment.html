@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0C1626">
+<title>Payment method · Fitzy</title>
+<link rel="icon" href="/assets/icons/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/assets/icons/icon-16.png" sizes="16x16" type="image/png">
+<!-- iOS applies its own rounded mask, so this one is a full-bleed square
+     with no transparency; the pre-rounded icon would go black at the
+     corners. -->
+<link rel="apple-touch-icon" href="/assets/icons/icon-apple-180.png">
+<!-- use-credentials so the manifest fetch carries the visitor's cookies.
+     Without it the browser fetches it anonymously, which behind an auth
+     gate gets redirected and drops "Add to Home Screen" back to a
+     generic icon. -->
+<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700;800&family=Barlow+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/fitzy.css">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/payments.css">
+<link rel="stylesheet" href="/assets/states.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hdr">
+    <a class="hdr__back" href="/app/home.html" aria-label="Back" style="color:#fff;text-decoration:none">←</a>
+    <img class="hdr__logo" src="/assets/fitzy-badge.png" alt="Fitzy Mobile Fueling">
+  </header>
+
+  <main class="app__body" id="main">
+    <h1 class="page-title">Payment method</h1>
+    <p class="page-sub">One card, used for your bookings and your fuel.</p>
+
+    <p class="help" id="loading" role="status" style="margin-top:14px">Loading…</p>
+
+    <!-- Payments not configured. Said plainly, instead of a card form that
+         cannot work. -->
+    <div class="warn" id="off" hidden style="margin-top:14px">
+      <div class="warn__title">Card payments are not switched on yet</div>
+      <p>There is nothing you need to do here. You'll be able to add a card once they are.</p>
+    </div>
+
+    <!-- The card on file -->
+    <section id="saved" hidden style="margin-top:14px">
+      <div class="card paycard">
+        <div class="paycard__main">
+          <div class="label">Card on file</div>
+          <div class="paycard__name num" id="card-name"></div>
+        </div>
+        <span class="chip" id="card-new" hidden>Saved</span>
+      </div>
+    </section>
+
+    <!-- No card yet -->
+    <div class="card" id="none" hidden style="margin-top:14px">
+      <strong>No card on file</strong>
+      <p class="help" style="margin-top:4px">Add one and we'll use it when you book.</p>
+    </div>
+
+    <!-- When this card gets charged. Factual only.
+         PLACEHOLDER: the authorisation wording for charging a saved card
+         after delivery is with the attorney and goes here. -->
+    <div class="card card--flush" id="when" hidden>
+      <div class="card__row paywhen">
+        <strong>When you book</strong>
+        <span>Delivery, any vehicle fees and your tip.</span>
+      </div>
+      <div class="card__row paywhen paywhen--later">
+        <strong>After we fill</strong>
+        <span>Fuel, on the gallons actually delivered at that day's posted rate.</span>
+      </div>
+    </div>
+
+    <button class="btn btn--primary" type="button" id="add" hidden style="margin-top:8px">Add a card</button>
+
+    <!-- Stripe draws the card fields inside #element, in its own frame. -->
+    <form class="form" id="form" hidden novalidate style="margin-top:8px">
+      <div class="card"><div id="element"></div></div>
+      <button class="btn btn--primary" type="submit" id="save">Save card</button>
+      <button class="textlink" type="button" id="cancel" style="margin:0 auto">Not now</button>
+    </form>
+
+    <p class="btn-reason" id="error" role="alert" hidden></p>
+    <button class="textlink btn--danger-link" type="button" id="remove" hidden style="margin:4px auto 0">
+      Remove this card
+    </button>
+    <p class="help" id="secure" hidden style="text-align:center;margin-top:6px">
+      Your card number goes straight to Stripe. We never see or store it.
+    </p>
+  </main>
+
+  <footer class="band"></footer>
+</div>
+
+<script type="module">
+import { showState } from '/assets/states.js';
+
+const $ = (id) => document.getElementById(id);
+const STRIPE_JS = 'https://js.stripe.com/endive/stripe.js';
+const BRANDS = {
+  visa: 'Visa', mastercard: 'Mastercard', amex: 'American Express', discover: 'Discover',
+  diners: 'Diners Club', jcb: 'JCB', unionpay: 'UnionPay',
+};
+
+let config = null;
+let card = null;
+let stripe = null;
+let elements = null;
+
+const err = (msg) => {
+  const e = $('error');
+  if (!msg) { e.hidden = true; return; }
+  e.textContent = msg;
+  e.hidden = false;
+  e.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+};
+
+/* fetch plus the two answers every call here has to deal with. */
+async function api(path, options) {
+  const res = await fetch(path, options);
+  if (res.status === 401) { location.replace('/app/'); return new Promise(() => {}); }
+  try { return { ok: res.ok, data: await res.json() }; }
+  catch { return { ok: false, data: { error: 'Something went wrong. Please try again.' } }; }
+}
+const send = (method, body) => ({
+  method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}),
+});
+
+async function busy(btn, label, work) {
+  const was = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = label;
+  try { await work(); } finally { btn.disabled = false; btn.textContent = was; }
+}
+
+/* --- what is on screen ---------------------------------------------------- */
+
+function draw({ justSaved = false } = {}) {
+  const on = config.enabled;
+  $('loading').hidden = true;
+  $('form').hidden = true;
+  $('off').hidden = on;
+  // A card saved earlier is still theirs to see if payments are switched off.
+  $('saved').hidden = !card;
+  $('none').hidden = !on || Boolean(card);
+  $('when').hidden = !on;
+  $('secure').hidden = !on;
+  $('add').hidden = !on;
+  $('add').textContent = card ? 'Replace card' : 'Add a card';
+  $('add').className = card ? 'btn btn--secondary' : 'btn btn--primary';
+  $('remove').hidden = !on || !card;
+  $('card-new').hidden = !justSaved;
+  if (card) $('card-name').textContent = `${BRANDS[card.brand] ?? 'Card'} ending in ${card.last4}`;
+}
+
+/* --- adding a card -------------------------------------------------------- */
+
+function loadStripe() {
+  if (window.Stripe) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = STRIPE_JS;
+    s.onload = resolve;
+    s.onerror = () => { s.remove(); reject(new Error('stripe.js')); };
+    document.head.append(s);
+  });
+}
+
+$('add').addEventListener('click', () => busy($('add'), 'One moment…', async () => {
+  err(null);
+  try {
+    await loadStripe();
+    const { ok, data } = await api('/api/payments/setup-intent', send('POST'));
+    if (!ok) return err(data.error);
+
+    stripe ??= window.Stripe(config.publishable_key);
+    elements = stripe.elements({
+      clientSecret: data.client_secret,
+      fonts: [{ cssSrc: 'https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&display=swap' }],
+      appearance: {
+        variables: {
+          fontFamily: 'Barlow, system-ui, sans-serif', fontSizeBase: '15px',
+          colorPrimary: '#8F5E0A', colorText: '#2C2C2A', colorDanger: '#C0311D',
+          borderRadius: '14px',
+        },
+      },
+    });
+    const field = elements.create('payment', {
+      layout: 'tabs',
+      wallets: { applePay: 'never', googlePay: 'never', link: 'never' },
+    });
+    field.on('loaderror', () => { draw(); err("The card form didn't load. Please try again."); });
+    $('element').replaceChildren();
+    field.mount('#element');
+
+    $('form').hidden = false;
+    $('add').hidden = true;
+    $('remove').hidden = true;
+    $('none').hidden = true;
+  } catch {
+    err('Network problem — the card form could not load.');
+  }
+}));
+
+$('cancel').addEventListener('click', () => { err(null); draw(); });
+
+async function record(setupIntentId) {
+  const { ok, data } = await api('/api/payments/method', send('POST', { setup_intent_id: setupIntentId }));
+  if (!ok) { draw(); return err(data.error); }
+  card = data.card;
+  draw({ justSaved: true });
+}
+
+$('form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  busy($('save'), 'Saving…', async () => {
+    err(null);
+    try {
+      const { error, setupIntent } = await stripe.confirmSetup({
+        elements,
+        redirect: 'if_required',
+        confirmParams: { return_url: `${location.origin}/app/payment.html` },
+      });
+      if (error) return err(error.message || 'That card was not accepted.');
+      await record(setupIntent.id);
+    } catch {
+      err('Network problem — we could not confirm your card was saved. Reload to check.');
+    }
+  });
+});
+
+$('remove').addEventListener('click', () => busy($('remove'), 'Removing…', async () => {
+  err(null);
+  try {
+    const { ok, data } = await api('/api/payments/method', { method: 'DELETE' });
+    // The refusal says which delivery is still counting on this card.
+    if (!ok) return err(data.error);
+    card = null;
+    draw();
+  } catch {
+    err('Network problem — nothing was removed.');
+  }
+}));
+
+/* --- load ----------------------------------------------------------------- */
+
+let cfg, method;
+try {
+  [cfg, method] = await Promise.all([api('/api/payments/config'), api('/api/payments/method')]);
+} catch {
+  showState($('main'), 'network');
+}
+if (cfg && method) {
+  if (!cfg.ok || !method.ok) showState($('main'), 'error', { phone: cfg.data?.support_phone });
+  else {
+    config = cfg.data;
+    card = method.data.card;
+    draw();
+
+    // Back from a bank's own page. Take the ids out of the address bar and
+    // finish saving.
+    const returned = new URLSearchParams(location.search).get('setup_intent');
+    if (returned) {
+      history.replaceState(null, '', '/app/payment.html');
+      if (config.enabled) {
+        try { await record(returned); } catch { err('Network problem — reload to check your card.'); }
+      }
+    }
+  }
+}
+</script>
+</body>
+</html>
