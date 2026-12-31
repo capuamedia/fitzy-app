@@ -84,6 +84,16 @@ function alertBox(kind, title, body) {
   return box;
 }
 
+/* The app saves the address as JSON. Older orders hold a plain string. */
+function addressText(raw) {
+  let a = null;
+  try { a = JSON.parse(raw); } catch { /* plain text */ }
+  if (!a || typeof a !== 'object') return raw;
+  const street = [a.address_line1, a.address_line2].filter(Boolean).join(', ');
+  const city = [a.city, [a.state, a.zip].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  return [a.label, street, city].filter(Boolean).join(' · ') || raw;
+}
+
 function orderCard(o) {
   const meta = STATUS[o.status] || STATUS.scheduled;
   const problem = o.needs_gallons || o.needs_photos;
@@ -96,7 +106,7 @@ function orderCard(o) {
   card.append(top);
 
   card.append(el('div', 'ops-order__who', `${o.first_name} ${o.last_name}`));
-  card.append(el('div', 'ops-order__where', o.address_snapshot));
+  card.append(el('div', 'ops-order__where', addressText(o.address_snapshot)));
 
   const bits = el('div', 'ops-order__meta');
   bits.append(el('span', 'chip', `${o.vehicle_count} vehicle${o.vehicle_count === 1 ? '' : 's'}`));
