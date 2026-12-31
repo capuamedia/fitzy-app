@@ -25,38 +25,62 @@ independent reviews have each re-checked that.
 
 **No Stripe key of any kind goes on the production database yet.**
 
-## Where it stands after three review rounds
+## Where it stands after four review rounds
 
 **Order money (booking charge, fuel charge, corrections, cash switch, refunds, late
-fee): sound under test.** The third review found no double charge, over-refund or
-unlisted stuck money on orders across 40,000 generated failure sequences, and confirmed
-the nine second-round findings fixed (two of them only partly, see below). None of it
-has run against real Stripe.
+fee): sound under test, and wired.** Two independent reviews found no double charge,
+over-refund or unlisted stuck money, and the fourth re-checked that the wired flows did
+not regress. None of it has run against real Stripe.
 
-**Membership billing: not sound.** Open, reproduced:
+**Membership billing engine (`payments.js`): sound under test, NOT wired.** The fourth
+review ran 128,000 generated membership histories against it with no hard failure, and
+confirmed the cancelled-member, dashboard-end-date and cancel/resume-recovery defects
+fixed.
 
-1. **A cancelled member keeps being billed and nobody is told.** A join succeeds at
-   Stripe but the response is lost; the member presses Cancel while the row is on hold;
-   our flag is set but Stripe is never told; the membership later closes on our side
-   while Stripe renews it. Nothing lists it. The member can also join again, leaving
-   two live subscriptions.
-2. The same blind spot via an end date set in the Stripe dashboard, and via a lost
-   resume response.
-3. Cancel and resume have no recovery path when their outcome is unknown, though the
-   docs say the reconcile job covers them.
+**Membership wiring: blocked.** The reviewer wired a private copy literally from the
+instructions and reproduced members billed after being told they had cancelled, paid
+months lost, and free visits. Before `functions/_shared/membership.js`,
+`functions/api/membership/*`, the membership screens and `booking.js` are changed:
+
+1. Cancel and resume routes must ALWAYS call the payment function when payments are on
+   (today `cancel.js` and `resume.js` skip it when our own flag already says so), and
+   must answer "no membership" when the row is gone instead of a 500. The page must
+   offer Cancel whenever a cancel is not confirmed.
+2. `closeEndedMemberships` and `activeMembership` must change together to one rule:
+   the last covered day is `ends_on` if set; otherwise `cycle_end` if the membership is
+   cancelling or has no subscription; otherwise there is none. Closing on `cycle_end`
+   alone destroys a paid month when a member cancels on renewal day before the
+   renewal webhook arrives. The `cancel_wanted` test must be `IS NOT 0`, not `!= 0`.
+3. Join: insert as `paused` and call `startMembership`, but keep `active` for local
+   test mode; mark a refused join `cancelled` only with
+   `AND status = 'paused' AND stripe_subscription_id IS NULL`; `billingMode` needs a
+   live value or the page never offers a join.
+4. **Client decision:** visits booked into a cycle that has not been paid for. Today a
+   renewing member can book next cycle's visits at $0 and then cancel; the visits stay
+   free. Options: charge them per visit, cancel them with the membership, or do not
+   cover a visit until its cycle is paid.
+5. **Client decision:** a member who cancels while the current period is unpaid
+   (past due, or in the hour Stripe holds the renewal invoice) is still charged for
+   that month. Options: end the subscription immediately, or tell the member one more
+   charge is coming.
 
 **Other open items**
 
-4. A late cancel of a booking whose charge never went through (card needed bank
-   approval, never given) skips the $25 fee the customer was shown. Needs a client
-   decision: collect it, or waive it and say so.
-5. `settleIfCancelled` does not follow the documented result shape, so wiring ops
-   cancel from the docs would show an error on every cancel.
-6. Smaller: a failed product lookup during a join leaves a row the job cannot resolve;
-   `abandonBooking` on a zero-total covered visit wipes a late fee; ops screens must
-   not trust `fuel_payment_status = 'paid'` alone after a correction.
+- **Client decision:** a late cancel of a booking whose charge never went through
+  skips the $25 fee. It is listed for ops as "not a debt until decided".
+- "Pause collection" set in the Stripe dashboard gives free months unlisted. Fix
+  before live keys.
+- A dashboard change whose webhook never arrives is noticed only when that membership
+  is next touched or two days after its cycle ends.
+- `docs/payments.md` opens by saying nothing is wired; booking, delivery settlement
+  and customer cancel are.
 
 ## Deploy order
+
+`migrations/0008_membership_changes.sql` adds seven columns and changes no rows. Nothing
+reads them while keys are absent, but apply it with the others: it becomes essential
+before any key is set and before membership wiring ships (after which a missing 0008
+would break every quote and booking).
 
 `migrations/0007_payments_integrity.sql` must be applied before this code is deployed,
 even with payments off. The customer order screen reads a view it creates; without it,
@@ -93,5 +117,5 @@ already has conflicting rows; production should have none
 - Attorney wording in place for charging the saved card after delivery and for
   automatic renewal.
 
-Schema: `0004` and `0007` are frozen once applied. Further payments schema changes are
-`0008` onward.
+Schema: `0004`, `0007` and `0008` are frozen once applied. Further payments schema
+changes are `0009` onward.
