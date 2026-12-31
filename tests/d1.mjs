@@ -7,8 +7,12 @@ export function makeDb(){
   s.exec(readFileSync(R+'/schema/002_seed_config.sql','utf8'));
   const prep=(q,a=[])=>({bind:(...b)=>{ if(b.some(x=>x===undefined)) throw Error('D1 rejects undefined: '+q); return prep(q,b)},
     first:async()=>s.prepare(q).get(...a)??null, all:async()=>({results:s.prepare(q).all(...a)}),
+    runSync:()=>{const r=s.prepare(q).run(...a);return{meta:{changes:Number(r.changes)}}},
     run:async()=>{const r=s.prepare(q).run(...a);return{meta:{changes:Number(r.changes)}}}});
-  return {raw:s,prepare:q=>prep(q),batch:async st=>{s.exec('BEGIN');try{const o=[];for(const x of st)o.push(await x.run());s.exec('COMMIT');return o}catch(e){s.exec('ROLLBACK');throw e}}};
+  return {raw:s,prepare:q=>prep(q),
+    // D1 runs a batch as one serialised transaction, so nothing else can interleave with it.
+    // No await inside, or two concurrent batches would overlap here in a way D1 never allows.
+    batch:async st=>{s.exec('BEGIN');try{const o=[];for(const x of st)o.push(x.runSync());s.exec('COMMIT');return o}catch(e){s.exec('ROLLBACK');throw e}}};
 }
 export function user(db,id,zone,zip,opts={}){
   db.raw.prepare("INSERT INTO users(id,first_name,last_name,phone,email,sms_service_consent,sms_consent_at) VALUES(?,?,?,?,?,1,'2026-11-05T20:00:00.000Z')").run(id,'Test','Person','+1805555'+String(1000+Math.floor(Math.random()*8999)),'t@example.test');

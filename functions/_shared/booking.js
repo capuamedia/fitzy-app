@@ -16,6 +16,7 @@ import {
   getSettings, asInt, asBool, serviceDate, serviceTime,
   windowsForDay, effectiveRates, staleness, centsToUsd, millsToUsd,
 } from './lib.js';
+import { nextCycle } from './membership.js';
 
 export const SETTING_KEYS = [
   'window_length_minutes', 'slots_per_window', 'booking_horizon_days',
@@ -70,7 +71,7 @@ const minutesOf = (hhmm) => {
  * one does, so a member cannot book past their allowance and then have it
  * reappear because nothing has happened yet.
  */
-export async function activeMembership(db, userId) {
+export async function activeMembership(db, userId, deliveryDate = serviceDate()) {
   const m = await db
     .prepare(
       `SELECT * FROM memberships
@@ -81,16 +82,51 @@ export async function activeMembership(db, userId) {
     .first();
   if (!m) return null;
 
+  // Which cycle does this delivery fall in? The membership is a set of
+  // visits per PAID cycle, so the question is always asked about the
+  // delivery date, never about today. Asking about today let a member book
+  // any date after their cycle ended as a covered visit, uncounted.
+  let cycle = { cycle_start: m.cycle_start, cycle_end: m.cycle_end };
+  let projected = false;
+
+  if (deliveryDate > m.cycle_end) {
+    // Past the last paid day. A membership that is ending, or that nothing
+    // will renew (no subscription behind it), covers nothing out there.
+    if (m.cancel_at_period_end || !m.stripe_subscription_id) return null;
+
+    // A renewing membership: count the visit against the cycle it will
+    // actually land in, so it uses up a visit there rather than nowhere.
+    // Bounded, because the booking horizon is two weeks, not two years.
+    let step = { ...m };
+    for (let i = 0; i < 3 && deliveryDate > step.cycle_end; i += 1) {
+      step = { ...step, ...nextCycle(step) };
+    }
+    if (deliveryDate > step.cycle_end) return null;
+    cycle = { cycle_start: step.cycle_start, cycle_end: step.cycle_end };
+    projected = true;
+  } else if (deliveryDate < m.cycle_start) {
+    return null;
+  }
+
   const used = await db
     .prepare(
       `SELECT COUNT(*) AS n FROM orders
         WHERE membership_id = ? AND status != 'cancelled'
           AND delivery_date >= ? AND delivery_date <= ?`
     )
-    .bind(m.id, m.cycle_start, m.cycle_end)
+    .bind(m.id, cycle.cycle_start, cycle.cycle_end)
     .first();
 
-  return { ...m, visits_used: used.n };
+  // `counted_from`/`counted_to` are the window the visit count came from.
+  // The booking write repeats the count against exactly this window inside
+  // its insert, so two bookings racing for the last visit cannot both win.
+  return {
+    ...m,
+    visits_used: used.n,
+    counted_from: cycle.cycle_start,
+    counted_to: cycle.cycle_end,
+    projected_cycle: projected,
+  };
 }
 
 export function priceVisit({ zone, vehicles, membership, tipCents, settings }) {
