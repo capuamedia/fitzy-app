@@ -6,13 +6,13 @@
  */
 
 import { json, fail, currentUser } from '../../_shared/lib.js';
-import { stripeEnabled, publishableKey, createSetupIntent } from '../../_shared/stripe.js';
+import { paymentsReady, createSetupIntent } from '../../_shared/stripe.js';
 import { customerFor } from '../../_shared/payments.js';
 
 export async function onRequestPost({ request, env }) {
   const user = await currentUser(request, env.DB);
   if (!user) return fail('Not signed in', 401);
-  if (!stripeEnabled(env) || !publishableKey(env)) {
+  if (!paymentsReady(env)) {
     return json({ error: 'Card payments are not switched on yet.', disabled: true }, 503);
   }
 

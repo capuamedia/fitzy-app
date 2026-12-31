@@ -36,32 +36,36 @@ const TIMEOUT_MS = 20000;
 
 /* ----------------------------------------------------------------- keys -- */
 
-// .dev.vars.example ships `sk_test_xxx`. Copying that file must not turn
-// payments on.
-const isPlaceholder = (v) => /_x+$/i.test(v);
+/**
+ * A real key is a prefix and a long random string. Anything else is a
+ * placeholder somebody forgot to replace: `sk_test_xxx`,
+ * `sk_test_your_key_here`, `sk_test_00000000000000000000`.
+ */
+const looksReal = (key, prefix) => {
+  const m = typeof key === 'string' && new RegExp(`^(?:${prefix})([A-Za-z0-9]{20,})$`).exec(key);
+  return Boolean(m) && /\d/.test(m[1]) && /[A-Za-z]/.test(m[1]) && new Set(m[1]).size >= 8;
+};
 
-export function stripeEnabled(env) {
-  const key = env?.STRIPE_SECRET_KEY;
-  return typeof key === 'string' && /^(sk|rk)_/.test(key) && !isPlaceholder(key);
-}
+/** The secret key is usable. On its own this is not enough to take payment. */
+export const stripeEnabled = (env) => looksReal(env?.STRIPE_SECRET_KEY, '(?:sk|rk)_(?:test|live)_');
+
+export const isLiveMode = (env) => /^(sk|rk)_live_/.test(env?.STRIPE_SECRET_KEY ?? '');
+
+/**
+ * Payments are on: a secret key and a publishable key, both real, both test
+ * or both live. The one question every path that touches money asks, so the
+ * card screen, the charges and the webhook cannot disagree about it.
+ */
+export const paymentsReady = (env) => stripeEnabled(env)
+  && looksReal(env.STRIPE_PUBLISHABLE_KEY, isLiveMode(env) ? 'pk_live_' : 'pk_test_');
 
 /** The publishable key, or null. Never returns anything that is not one. */
-export function publishableKey(env) {
-  const key = env?.STRIPE_PUBLISHABLE_KEY;
-  if (typeof key !== 'string' || !key.startsWith('pk_') || isPlaceholder(key)) return null;
-  // A test key on one side and a live key on the other fails in the
-  // customer's hands, after they have typed their card.
-  if (stripeEnabled(env)
-      && key.startsWith('pk_live_') !== /^(sk|rk)_live_/.test(env.STRIPE_SECRET_KEY)) return null;
-  return key;
-}
+export const publishableKey = (env) => (paymentsReady(env) ? env.STRIPE_PUBLISHABLE_KEY : null);
 
-export function webhookSecret(env) {
-  const s = env?.STRIPE_WEBHOOK_SECRET;
-  return typeof s === 'string' && s.startsWith('whsec_') && !isPlaceholder(s) ? s : null;
-}
+export const webhookSecret = (env) =>
+  (looksReal(env?.STRIPE_WEBHOOK_SECRET, 'whsec_') ? env.STRIPE_WEBHOOK_SECRET : null);
 
-const DISABLED = Object.freeze({
+export const DISABLED = Object.freeze({
   ok: false, disabled: true, id: null, status: null,
   error: 'payments_disabled', message: 'Card payments are not switched on yet.',
   requires_action: false,
@@ -96,6 +100,7 @@ export async function stripeRequest(env, method, path, params = null, idempotenc
     throw new Error(`Stripe write to ${path} without an idempotency key`);
   }
 
+  // GET and DELETE are repeatable as they are; Stripe ignores a key on them.
   const headers = {
     authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
     'stripe-version': STRIPE_API_VERSION,
@@ -151,8 +156,7 @@ function failure(r) {
     // Only card errors carry wording meant for the cardholder. Anything
     // else describes our own mistake.
     message: e.type === 'card_error' && e.message ? e.message : GENERIC,
-    requires_action: code === 'authentication_required'
-      || code === 'subscription_payment_intent_requires_action',
+    requires_action: code === 'authentication_required',
     outcome_unknown: Boolean(r.unknown),
   };
 }
@@ -164,19 +168,27 @@ const oneTimeKey = (label) => `fitzy:${label}:${crypto.randomUUID()}`;
 
 /* ------------------------------------------------------------- customer -- */
 
-/** Return the user's Stripe customer, creating it the first time. */
+/**
+ * Return the user's Stripe customer, creating it the first time.
+ *
+ * Created with the user id and nothing else. The key is fixed per user, so
+ * a lost response is retried as the same request even if they changed their
+ * email in between; Stripe refuses a repeated key with different details.
+ * The details go on afterwards, and failing to add them fails nothing.
+ */
 export async function ensureCustomer(env, user) {
   if (!stripeEnabled(env)) return { ...DISABLED };
   if (user.stripe_customer_id) {
     return { ok: true, id: user.stripe_customer_id, status: 'existing', error: null, requires_action: false };
   }
-  const r = await stripeRequest(env, 'POST', '/customers', {
+  const r = await stripeRequest(env, 'POST', '/customers',
+    { metadata: { user_id: user.id } }, `fitzy:customer:${user.id}`);
+  if (!r.ok) return failure(r);
+  await stripeRequest(env, 'POST', `/customers/${enc(r.data.id)}`, {
     name: `${user.first_name} ${user.last_name}`.trim(),
     phone: user.phone,
     email: user.email || undefined,
-    metadata: { user_id: user.id },
-  }, `fitzy:customer:${user.id}`);
-  if (!r.ok) return failure(r);
+  }, oneTimeKey('customer-details'));
   return { ok: true, id: r.data.id, status: 'created', error: null, requires_action: false };
 }
 
@@ -203,7 +215,7 @@ export async function retrieveSetupIntent(env, id) {
   if (!r.ok) return failure(r);
   return {
     ok: true, id: r.data.id, status: r.data.status, error: null, requires_action: false,
-    customer: r.data.customer, payment_method: r.data.payment_method,
+    customer: r.data.customer, payment_method: r.data.payment_method, created: r.data.created,
   };
 }
 
@@ -272,43 +284,23 @@ function chargeResult(r) {
   return { ...failure(r), ...base };
 }
 
-/**
- * Charge a saved card.
- *
- * With `paymentIntentId`, retries that same intent instead of creating one.
- * An intent can only ever succeed once, so a retry that crosses paths with
- * a late success cannot charge the customer twice.
- */
-async function charge(env, kind, {
-  customerId, paymentMethodId, amountCents, orderId, idempotencyKey,
-  paymentIntentId = null, description = null,
+const invalidAmount = () => ({
+  ok: false, id: null, status: null, error: 'invalid_amount',
+  message: GENERIC, requires_action: false,
+});
+const isAmount = (n) => Number.isInteger(n) && n > 0;
+
+// Only the booking is charged with the customer looking at the screen, so
+// only then can their bank ask them something.
+const presence = (offSession) => (offSession ? { off_session: true } : { use_stripe_sdk: true });
+
+/** Charge a saved card with a new PaymentIntent. */
+export async function createCharge(env, {
+  kind, customerId, paymentMethodId, amountCents, orderId, idempotencyKey,
+  offSession = true, description = null,
 }) {
   if (!stripeEnabled(env)) return { ...DISABLED };
-  if (!Number.isInteger(amountCents) || amountCents <= 0) {
-    return {
-      ok: false, id: null, status: null, error: 'invalid_amount',
-      message: GENERIC, requires_action: false,
-    };
-  }
-
-  // Fuel is charged after the customer has walked away. Booking is charged
-  // with them looking at the screen, so their bank can ask them something.
-  const presence = kind === 'fuel' ? { off_session: true } : { use_stripe_sdk: true };
-
-  if (paymentIntentId) {
-    const path = `/payment_intents/${enc(paymentIntentId)}`;
-    // The amount is re-sent every time: ops may have corrected the gallons
-    // since the declined attempt.
-    let r = await stripeRequest(env, 'POST', path, { amount: amountCents }, `${idempotencyKey}:amount`);
-    if (r.ok) {
-      r = await stripeRequest(env, 'POST', `${path}/confirm`,
-        { payment_method: paymentMethodId, ...presence }, idempotencyKey);
-    }
-    // Stripe cancels an intent after too many attempts. A cancelled intent
-    // can never collect, so starting a fresh one is safe.
-    if ((r.ok ? r.data : r.error?.payment_intent)?.status !== 'canceled') return chargeResult(r);
-  }
-
+  if (!isAmount(amountCents)) return invalidAmount();
   return chargeResult(await stripeRequest(env, 'POST', '/payment_intents', {
     amount: amountCents,
     currency: 'usd',
@@ -316,47 +308,93 @@ async function charge(env, kind, {
     payment_method: paymentMethodId,
     allowed_payment_method_types: ['card'],
     confirm: true,
-    ...presence,
+    ...presence(offSession),
     description: description || undefined,
     // How a webhook finds its way back to the order, even if our own
     // response never arrived.
     metadata: { order_id: orderId, kind },
-  }, paymentIntentId ? `${idempotencyKey}:new` : idempotencyKey));
+  }, idempotencyKey));
 }
 
-export const chargeBooking = (env, args) => charge(env, 'booking', args);
-export const chargeFuelOffSession = (env, args) => charge(env, 'fuel', args);
+/** Try an unpaid PaymentIntent again. It can only ever succeed once. */
+export async function confirmCharge(env, id, { paymentMethodId, idempotencyKey, offSession = true }) {
+  if (!stripeEnabled(env)) return { ...DISABLED };
+  const r = chargeResult(await stripeRequest(env, 'POST', `/payment_intents/${enc(id)}/confirm`,
+    { payment_method: paymentMethodId, ...presence(offSession) }, idempotencyKey));
+  return { ...r, id: r.id ?? id };
+}
 
-/** Call off a charge that has not gone through. */
+const intentOf = (pi) => ({
+  id: pi.id, status: pi.status, amount: pi.amount, amount_received: pi.amount_received,
+  payment_method: pi.payment_method, client_secret: pi.client_secret, metadata: pi.metadata ?? {},
+});
+
+/** How a PaymentIntent stands now. { ok, intent } with intent null if there is none. */
+export async function readIntent(env, id) {
+  const r = await stripeRequest(env, 'GET', `/payment_intents/${enc(id)}`);
+  if (r.ok) return { ok: true, intent: intentOf(r.data) };
+  return r.http === 404 ? { ok: true, intent: null } : failure(r);
+}
+
+/**
+ * The PaymentIntent for a charge whose response was lost, by the order id
+ * we put on it. A paid one is returned ahead of any other.
+ */
+export async function findIntent(env, { customerId, orderId, kind, since }) {
+  const r = await stripeRequest(env, 'GET', '/payment_intents',
+    { customer: customerId, created: { gte: since }, limit: 100 });
+  if (!r.ok) return failure(r);
+  const mine = r.data.data.filter((pi) => pi.metadata?.order_id === orderId && pi.metadata?.kind === kind);
+  const hit = mine.find((pi) => pi.status === 'succeeded') ?? mine[0];
+  // More pages means "not here" would be a guess.
+  if (!hit && r.data.has_more) return { ...failure({ error: {}, unknown: true }) };
+  return { ok: true, intent: hit ? intentOf(hit) : null };
+}
+
+/**
+ * Call off a charge that has not gone through. Ok only when Stripe says it
+ * is cancelled; anything else, read the intent to find out where it is.
+ */
 export async function cancelPaymentIntent(env, id) {
   const r = await stripeRequest(env, 'POST', `/payment_intents/${enc(id)}/cancel`,
-    { cancellation_reason: 'requested_by_customer' }, `fitzy:cancel-pi:${id}`);
-  if (r.ok) return { ok: true, id: r.data.id, status: r.data.status, error: null, requires_action: false };
-  const pi = r.error?.payment_intent;
-  if (pi?.status === 'canceled') return { ok: true, id: pi.id, status: 'canceled', error: null, requires_action: false };
-  return { ...failure(r), id, status: pi?.status ?? null };
+    { cancellation_reason: 'requested_by_customer' },
+    // Fresh each time. Cancelling twice is harmless, and a fixed key would
+    // hand back a stored 500 for a day.
+    oneTimeKey('cancel-pi'));
+  if (!r.ok) return { ...failure(r), id };
+  return { ok: r.data.status === 'canceled', id, status: r.data.status, error: null, requires_action: false };
 }
 
 /** Refund exactly the amount given. What that amount should be is policy, and policy is booking.js. */
-export async function refund(env, { paymentIntentId, amountCents, orderId, idempotencyKey }) {
+export async function refund(env, { paymentIntentId, amountCents, orderId, paymentId, idempotencyKey }) {
   if (!stripeEnabled(env)) return { ...DISABLED };
-  if (!Number.isInteger(amountCents) || amountCents <= 0) {
-    return {
-      ok: false, id: null, status: null, error: 'invalid_amount',
-      message: GENERIC, requires_action: false,
-    };
-  }
+  if (!isAmount(amountCents)) return invalidAmount();
   const r = await stripeRequest(env, 'POST', '/refunds', {
     payment_intent: paymentIntentId,
     amount: amountCents,
     reason: 'requested_by_customer',
-    metadata: { order_id: orderId },
+    // Our ledger row, so a refund whose response was lost can be matched.
+    metadata: { order_id: orderId, payment_id: paymentId },
   }, idempotencyKey);
   if (!r.ok) return failure(r);
-  const ok = r.data.status === 'succeeded' || r.data.status === 'pending';
+  const ok = refundWentOut(r.data.status);
   return {
     ok, id: r.data.id, status: r.data.status,
     error: ok ? null : `refund_${r.data.status}`, requires_action: false,
+  };
+}
+
+export const refundWentOut = (status) => status !== 'failed' && status !== 'canceled';
+
+/** Every refund on a PaymentIntent, as Stripe has them now. */
+export async function listRefunds(env, paymentIntentId) {
+  const r = await stripeRequest(env, 'GET', '/refunds', { payment_intent: paymentIntentId, limit: 100 });
+  if (!r.ok) return failure(r);
+  return {
+    ok: true,
+    refunds: r.data.data.map((x) => ({
+      id: x.id, amount: x.amount, went_out: refundWentOut(x.status), payment_id: x.metadata?.payment_id ?? null,
+    })),
   };
 }
 
@@ -392,8 +430,9 @@ export async function ensurePlanProduct(env, plan) {
   const got = await stripeRequest(env, 'GET', `/products/${id}`);
   if (!got.ok) {
     if (got.disabled || got.http !== 404) return failure(got);
-    const made = await stripeRequest(env, 'POST', '/products', { id, name: plan.name }, `fitzy:product:${id}`);
-    // Someone else joining at the same moment may have created it first.
+    const made = await stripeRequest(env, 'POST', '/products', { id, name: plan.name }, oneTimeKey('product'));
+    // Someone else joining at the same moment may have created it first. The
+    // id is what stops a duplicate, so the key does not have to.
     if (!made.ok && made.error?.code !== 'resource_already_exists') return failure(made);
   }
   return { ok: true, id, status: 'ready', error: null, requires_action: false };
@@ -406,19 +445,18 @@ export async function ensurePlanProduct(env, plan) {
  * cycle anchored on the 31st bills on the last day of shorter months, which
  * is the rule in settings.
  *
- * `error_if_incomplete` means a declined card leaves no subscription
- * behind. The alternative leaves a half-made one that can still be paid
- * later, after the customer has already joined again.
+ * `error_if_incomplete` means a card that cannot be charged leaves no
+ * subscription behind. The alternative leaves a half-made one that can
+ * still be paid hours later, after the customer has joined again. The cost
+ * is that a card whose bank insists on approving this payment cannot be
+ * used to join, so that case says to use another card.
  */
-export async function createSubscription(env, { customerId, priceCents, productId, membershipId }) {
+export async function createSubscription(env, {
+  customerId, priceCents, productId, membershipId, idempotencyKey,
+}) {
   if (!stripeEnabled(env)) return { ...DISABLED };
-  if (!Number.isInteger(priceCents) || priceCents <= 0) {
-    return {
-      ok: false, id: null, status: null, error: 'invalid_amount',
-      message: GENERIC, requires_action: false,
-    };
-  }
-  return subResult(await stripeRequest(env, 'POST', '/subscriptions', {
+  if (!isAmount(priceCents)) return invalidAmount();
+  const r = await stripeRequest(env, 'POST', '/subscriptions', {
     customer: customerId,
     items: [{
       price_data: {
@@ -428,7 +466,30 @@ export async function createSubscription(env, { customerId, priceCents, productI
     }],
     payment_behavior: 'error_if_incomplete',
     metadata: { membership_id: membershipId },
-  }, `fitzy:sub:${membershipId}`));
+  }, idempotencyKey);
+  if (r.ok) return subResult(r);
+
+  const bad = failure(r);
+  const code = r.error?.decline_code === 'authentication_required' ? 'authentication_required' : r.error?.code;
+  if (code === 'authentication_required' || /requires_action|action_required/.test(code ?? '')) {
+    return {
+      ...bad, error: 'card_needs_approval', requires_action: false,
+      message: "Your bank wants to approve this payment and we can't do that here. Please use another card.",
+    };
+  }
+  // The docs promise a 402 when the payment fails but not which code comes
+  // with it, so any 402 is about the card.
+  if (r.http === 402 && r.error?.type !== 'card_error') {
+    return { ...bad, message: "We couldn't charge that card. Please use another card." };
+  }
+  return bad;
+}
+
+/** End a subscription now. Only for one that should not exist. */
+export async function endSubscription(env, id) {
+  const r = await stripeRequest(env, 'DELETE', `/subscriptions/${enc(id)}`);
+  if (r.http === 404) return { ok: true, id, status: 'canceled', error: null, requires_action: false };
+  return subResult(r);
 }
 
 export async function retrieveSubscription(env, id) {
@@ -444,7 +505,20 @@ const setCancel = async (env, id, value) => subResult(await stripeRequest(
 ));
 
 export const cancelSubscriptionAtPeriodEnd = (env, id) => setCancel(env, id, true);
-export const resumeSubscription = (env, id) => setCancel(env, id, false);
+
+/**
+ * Carry on renewing. Ok only if the subscription that comes back is no
+ * longer ending: one given an end DATE in the dashboard may still be, and
+ * the docs do not say that clearing the flag clears the date.
+ */
+export async function resumeSubscription(env, id) {
+  const r = await setCancel(env, id, false);
+  if (!r.ok || !r.cancel_at_period_end) return r;
+  return {
+    ...r, ok: false, error: 'still_ending',
+    message: 'We could not restart your membership here. Call us and we will do it for you.',
+  };
+}
 
 /* ---------------------------------------------------- webhook signature -- */
 

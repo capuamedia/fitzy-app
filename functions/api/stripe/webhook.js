@@ -5,19 +5,22 @@
  * the Access gate, so the signature is the whole of its security. Nothing
  * in the body is parsed, logged or believed until it verifies.
  *
- *   503  no signing secret configured
- *   400  the signature does not check out
+ *   503  payments are not switched on, or there is no signing secret
+ *   400  the signature does not check out, or it is a test event on a live
+ *        key or the other way round
  *   200  applied, already applied, or not an event we use
  *   500  could not apply it; Stripe will deliver it again
  */
 
 import { json, fail } from '../../_shared/lib.js';
-import { verifyStripeSignature, webhookSecret } from '../../_shared/stripe.js';
-import { statementsFor } from '../../_shared/stripe-events.js';
+import {
+  paymentsReady, isLiveMode, verifyStripeSignature, webhookSecret,
+} from '../../_shared/stripe.js';
+import { statementsFor, followUp } from '../../_shared/stripe-events.js';
 
 export async function onRequestPost({ request, env }) {
   const secret = webhookSecret(env);
-  if (!secret) return fail('Webhook is not configured', 503);
+  if (!paymentsReady(env) || !secret) return fail('Webhook is not configured', 503);
 
   // The bytes as sent. Parsing and re-serialising would change them, and
   // the signature with them.
@@ -32,22 +35,35 @@ export async function onRequestPost({ request, env }) {
   try { event = JSON.parse(new TextDecoder().decode(raw)); } catch { return fail('Bad payload', 400); }
   if (!event?.id || !event.type || !event.data?.object) return fail('Bad payload', 400);
 
+  if (event.livemode !== isLiveMode(env)) {
+    console.warn(`[stripe] webhook refused: livemode ${event.livemode}`);
+    return fail('Wrong mode', 400);
+  }
+
   const seen = () => env.DB.prepare('SELECT id FROM stripe_events WHERE id = ?').bind(event.id).first();
+  let duplicate = false;
 
   try {
-    if (await seen()) return json({ received: true, duplicate: true });
-
-    // The id goes in with the changes it caused, in one transaction. Two
-    // deliveries at once: the second insert hits the primary key and its
-    // changes roll back with it.
-    await env.DB.batch([
-      env.DB.prepare('INSERT INTO stripe_events (id, type) VALUES (?, ?)').bind(event.id, event.type),
-      ...(await statementsFor(env, event)),
-    ]);
+    duplicate = Boolean(await seen());
+    if (!duplicate) {
+      const changes = await statementsFor(env, event);
+      try {
+        // The id goes in with the changes it caused, in one transaction. Two
+        // deliveries at once: the second insert hits the primary key and its
+        // changes roll back with it.
+        await env.DB.batch([
+          env.DB.prepare('INSERT INTO stripe_events (id, type) VALUES (?, ?)').bind(event.id, event.type),
+          ...changes,
+        ]);
+      } catch (e) {
+        duplicate = Boolean(await seen().catch(() => null));
+        if (!duplicate) throw e;
+      }
+    }
+    await followUp(env, event);
   } catch (e) {
-    if (await seen().catch(() => null)) return json({ received: true, duplicate: true });
     console.error(`[stripe] ${event.type} ${event.id} not applied: ${e?.message}`);
     return fail('Could not process this event', 500);
   }
-  return json({ received: true });
+  return json(duplicate ? { received: true, duplicate } : { received: true });
 }

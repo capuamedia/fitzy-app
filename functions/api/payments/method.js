@@ -7,7 +7,7 @@
  */
 
 import { json, fail, currentUser } from '../../_shared/lib.js';
-import { stripeEnabled, retrieveSetupIntent } from '../../_shared/stripe.js';
+import { paymentsReady, retrieveSetupIntent } from '../../_shared/stripe.js';
 import { adoptCard, cardInUse, removeCard } from '../../_shared/payments.js';
 
 const notOn = () => json({ error: 'Card payments are not switched on yet.', disabled: true }, 503);
@@ -24,7 +24,7 @@ export async function onRequestGet({ request, env }) {
 export async function onRequestPost({ request, env }) {
   const user = await currentUser(request, env.DB);
   if (!user) return fail('Not signed in', 401);
-  if (!stripeEnabled(env)) return notOn();
+  if (!paymentsReady(env)) return notOn();
 
   let body;
   try { body = await request.json(); } catch { return fail('Expected a JSON body'); }
@@ -42,7 +42,7 @@ export async function onRequestPost({ request, env }) {
     return fail('That card was not accepted. Please try again or use another.', 409);
   }
 
-  const saved = await adoptCard(env, user, intent.payment_method);
+  const saved = await adoptCard(env, user, intent.payment_method, intent.created);
   if (!saved.ok) return fail(saved.message, saved.outcome_unknown ? 502 : 409);
   return json({ ok: true, card: { brand: saved.brand, last4: saved.last4 } });
 }
@@ -50,7 +50,7 @@ export async function onRequestPost({ request, env }) {
 export async function onRequestDelete({ request, env }) {
   const user = await currentUser(request, env.DB);
   if (!user) return fail('Not signed in', 401);
-  if (!stripeEnabled(env)) return notOn();
+  if (!paymentsReady(env)) return notOn();
   if (!user.stripe_payment_method_id) return fail('There is no card to remove.', 404);
 
   // The fuel is charged after the delivery. Letting the card go first would
