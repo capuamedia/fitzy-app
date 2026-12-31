@@ -1,0 +1,540 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0C1626">
+<title>Membership · Fitzy</title>
+<link rel="icon" href="/assets/icons/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/assets/icons/icon-16.png" sizes="16x16" type="image/png">
+<!-- iOS applies its own rounded mask, so this one is a full-bleed square
+     with no transparency; the pre-rounded icon would go black at the
+     corners. -->
+<link rel="apple-touch-icon" href="/assets/icons/icon-apple-180.png">
+<!-- use-credentials so the manifest fetch carries the visitor's cookies.
+     Without it the browser fetches it anonymously, which behind an auth
+     gate gets redirected and drops "Add to Home Screen" back to a
+     generic icon. -->
+<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700;800&family=Barlow+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/fitzy.css">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/membership.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hdr">
+    <a class="hdr__back" id="back" href="/app/account.html" aria-label="Back" style="color:#fff;text-decoration:none">←</a>
+    <img class="hdr__logo" src="/assets/fitzy-badge.png" alt="Fitzy Mobile Fueling">
+  </header>
+
+  <main class="app__body">
+
+    <p class="page-sub" id="loading">Loading…</p>
+    <!-- Why the customer has just been moved. Cleared on the next move. -->
+    <p class="warn" id="notice" role="alert" hidden></p>
+    <section class="view" id="view-error" hidden>
+      <h1 class="page-title" tabindex="-1">Membership</h1>
+      <p class="error-text">We couldn't load this. Check your connection and try again.</p>
+      <button class="btn btn--secondary" type="button" id="reload">Try again</button>
+    </section>
+
+    <!-- ------------------------------------------ no address we can price -->
+    <section class="view" id="view-none" hidden>
+      <h1 class="page-title" tabindex="-1">Membership</h1>
+      <p class="page-sub" id="none-body"></p>
+      <a class="btn btn--primary" id="none-cta"></a>
+    </section>
+
+    <!-- ------------------------------------------------------- the offer -->
+    <section class="view" id="view-offer" hidden>
+      <div>
+        <h1 class="page-title" tabindex="-1">Plans for your area</h1>
+        <p class="page-sub">Pricing is set by service area. These are the numbers for yours.</p>
+      </div>
+      <div class="zoneline">
+        <span class="chip chip--amber" id="zone"></span>
+        <a class="textlink" href="/app/locations.html">Change address</a>
+      </div>
+      <div class="warn" id="short"></div>
+      <p class="visitdef" id="visitdef"></p>
+      <div class="pending" id="soon" hidden>Memberships open soon. You can see what they'll cost, but you can't join yet.</div>
+      <div id="plans" class="view"></div>
+      <div class="card">
+        <div class="label">On every visit, member or not</div>
+        <div class="line"><span>Fuel</span><span>Extra, billed after delivery</span></div>
+        <div class="line"><span id="extra-label"></span><span id="extra-fee"></span></div>
+        <div class="line"><span>Motorhome</span><span id="moho-fee"></span></div>
+      </div>
+    </section>
+
+    <!-- ---------------------------------------------- the commitment step -->
+    <section class="view" id="view-confirm" hidden>
+      <div>
+        <h1 class="page-title" tabindex="-1">Start your membership</h1>
+        <p class="page-sub" id="confirm-sub"></p>
+      </div>
+      <div class="card">
+        <div class="plan__price"><span id="confirm-price"></span> <small>per month</small></div>
+        <p class="help" style="margin-top:6px" id="confirm-covers"></p>
+      </div>
+      <div class="pending" id="confirm-test" hidden>Test mode. Your membership will start, but no card is charged.</div>
+
+      <!--
+        PLACEHOLDER, pending attorney review. The rows come from
+        renewalTerms() in functions/_shared/membership.js. California's
+        auto-renewal law needs price, interval, automatic renewal and how to
+        cancel shown before the customer commits, right beside the consent.
+        Do not collapse, shrink or move this block, do not pre-tick the box,
+        and do not fold the Terms of Service into it.
+      -->
+      <div class="terms">
+        <h2 class="terms__title">How your plan renews</h2>
+        <div id="terms-rows"></div>
+        <label class="consent consent--box" for="agree">
+          <span class="checkbox" id="cb-agree" aria-hidden="true"></span>
+          <input type="checkbox" id="agree" aria-describedby="join-error">
+          <span class="consent__text" id="agree-text"></span>
+        </label>
+      </div>
+
+      <div>
+        <button class="btn btn--primary is-disabled" type="button" id="join"></button>
+        <p class="btn-reason" id="join-error" role="alert">Tick the box above to continue.</p>
+      </div>
+      <button class="textlink" type="button" id="compare" style="margin:0 auto">Compare plans again</button>
+    </section>
+
+    <!-- ------------------------------------------------------------ done -->
+    <section class="view" id="view-done" hidden>
+      <div class="done">
+        <div class="done__mark"><img class="done__drop" src="/assets/droplet.png" alt=""></div>
+        <h1 class="done__title page-title" tabindex="-1">You're a member</h1>
+        <p class="done__body" id="done-body"></p>
+      </div>
+      <div class="pending" id="done-test" hidden></div>
+      <div class="card"><ul class="plainlist" id="done-recap"></ul></div>
+      <a class="btn btn--primary" href="/app/book.html">Book a fill-up</a>
+      <button class="textlink" type="button" id="done-go" style="margin:0 auto">Go to my membership</button>
+    </section>
+
+    <!-- ------------------------------------------------------ the member -->
+    <section class="view" id="view-member" hidden>
+      <h1 class="page-title" tabindex="-1">Your membership</h1>
+
+      <div class="problem" id="m-problem" hidden>
+        <b id="m-problem-title"></b><span id="m-problem-body"></span>
+      </div>
+      <a class="btn btn--primary" id="m-pay" href="/app/payment.html" hidden>Update payment method</a>
+
+      <div class="card">
+        <div class="status__head">
+          <span class="status__name" id="m-name"></span>
+          <span id="m-chip" class="chip chip--status"></span>
+        </div>
+        <p class="page-sub" id="m-price"></p>
+        <p class="help" id="m-extras" hidden></p>
+        <div class="status__when">
+          <div class="label" id="m-when-label"></div>
+          <div id="m-when"></div>
+          <div class="help" id="m-when-note"></div>
+        </div>
+      </div>
+
+      <div class="card" id="m-visits" hidden>
+        <div class="label">This billing cycle</div>
+        <div class="used" id="m-used"></div>
+        <p class="page-sub" id="m-left"></p>
+        <div class="segments" id="m-segments" aria-hidden="true"></div>
+        <p class="inset" id="m-def"></p>
+        <div id="m-list" style="margin-top:12px"></div>
+      </div>
+
+      <p class="btn-reason" id="m-error" role="alert" hidden></p>
+      <button class="btn btn--primary" type="button" id="resume" hidden>Resume my membership</button>
+
+      <div class="card card--flush">
+        <a class="card__row linkrow" href="/app/orders.html"><span>Past deliveries</span><span class="rowcard__chevron">›</span></a>
+        <a class="card__row linkrow" href="/app/payment.html"><span>Payment method</span><span class="rowcard__chevron">›</span></a>
+        <button class="card__row linkrow linkrow--danger" type="button" id="to-cancel"><span>Cancel membership</span><span class="rowcard__chevron">›</span></button>
+      </div>
+    </section>
+
+    <!-- ------------------------------------------------ cancel, one step --
+         No offer to stay, no second "are you sure", no required reason.
+         Leaving has to be at least as easy as joining was. -->
+    <section class="view" id="view-cancel" hidden>
+      <h1 class="page-title" tabindex="-1">Cancel your membership?</h1>
+      <div class="card"><ul class="plainlist" id="cancel-facts"></ul></div>
+      <div>
+        <button class="btn btn--secondary" type="button" id="cancel">Cancel my membership</button>
+        <p class="btn-reason" id="cancel-error" role="alert" hidden></p>
+      </div>
+      <button class="textlink" type="button" id="keep" style="margin:0 auto">Keep my membership</button>
+    </section>
+
+  </main>
+
+  <footer class="band"></footer>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+
+const VIEWS = ['error', 'none', 'offer', 'confirm', 'done', 'member', 'cancel'];
+/* Where Back goes from a step inside this page. Everything else leaves. */
+const PARENT = { confirm: 'offer', cancel: 'member' };
+let view = null;
+let data = null;
+let picked = null;
+
+function show(next, notice) {
+  view = next;
+  $('loading').hidden = true;
+  $('notice').hidden = !notice;
+  $('notice').textContent = notice || '';
+  for (const v of VIEWS) $(`view-${v}`).hidden = v !== next;
+  window.scrollTo(0, 0);
+  $(`view-${next}`).querySelector('h1').focus({ preventScroll: true });
+}
+
+$('back').addEventListener('click', (e) => {
+  if (!PARENT[view]) return;
+  e.preventDefault();
+  show(PARENT[view]);
+});
+$('reload').addEventListener('click', () => location.reload());
+
+const say = (id, msg, isError = true, phone = null) => {
+  $(id).hidden = !msg;
+  $(id).textContent = msg || '';
+  if (msg && phone) {
+    const call = el('a', null, phone.display);
+    call.href = `tel:${phone.tel}`;
+    $(id).append(' ', call);
+  }
+  $(id).classList.toggle('error-text', Boolean(msg) && isError);
+};
+
+async function post(path, body) {
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    });
+    if (res.status === 401) { location.replace('/app/'); return { error: 'Please sign in again.' }; }
+    const reply = await res.json();
+    return res.ok ? reply : {
+      error: reply.error || 'Something went wrong. Try again.',
+      status: res.status,
+      support_phone: reply.support_phone,
+    };
+  } catch {
+    return { error: 'Network problem. Try again.' };
+  }
+}
+
+const cars = (n) => (n === 1 ? '1 vehicle' : `${n} vehicles`);
+const visits = (n) => (n === 1 ? '1 visit' : `${n} visits`);
+const visitDefinition = () =>
+  `One visit is one trip to your location, covering up to ${cars(data.rules.vehicles_included)}. Two cars at the same stop is one visit.`;
+
+/* --- the offer ----------------------------------------------------------- */
+
+function breakEvenSentence(offer) {
+  const b = offer.break_even;
+  if (!b.visits) return `In ${data.zone.name}, paying per visit costs less.`;
+  const even = b.even_at ? `At ${visits(b.even_at)} a month it comes out about even. ` : '';
+  return `${even}From ${visits(b.visits)} a month in ${data.zone.name}, ${offer.name} costs less than paying each time. Fewer than ${b.even_at ? 'that' : b.visits}, pay per visit.`;
+}
+
+function planCard({ name, price, unit, items, note, lead }) {
+  const card = el('div', `card plan${lead ? ' plan--lead' : ''}`);
+  card.append(el('h2', 'label', name));
+  const p = el('div', 'plan__price', `${price} `);
+  p.append(el('small', null, unit));
+  const list = el('ul', 'plan__list');
+  for (const i of items) list.append(el('li', null, i));
+  card.append(p, list);
+  if (note) card.append(el('p', 'plan__note', note));
+  return card;
+}
+
+function drawOffer() {
+  const { zone, offers, rules } = data;
+  $('zone').textContent = `${zone.name} · ${zone.zip}`;
+  $('short').replaceChildren(el('span', 'warn__title', 'The short version'));
+  const standard = offers.find((o) => o.break_even);
+  $('short').hidden = !standard;
+  if (standard) $('short').append(breakEvenSentence(standard));
+  $('visitdef').textContent = visitDefinition();
+  $('extra-label').textContent = `Each vehicle past the first ${rules.vehicles_included}`;
+  $('extra-fee').textContent = rules.extra_vehicle;
+  $('moho-fee').textContent = rules.motorhome;
+
+  const closed = data.billing === 'unavailable';
+  $('soon').hidden = !closed;
+
+  const wrap = $('plans');
+  wrap.replaceChildren();
+  offers.forEach((o, i) => {
+    const b = o.break_even;
+    const card = planCard({
+      name: o.name,
+      price: o.price,
+      unit: 'per month',
+      items: [`${visits(o.visits_included)} a month`, `Up to ${cars(rules.vehicles_included)} per visit`, ...o.extras],
+      note: b?.visits ? `Saves ${b.saves} a month at ${visits(b.visits)}` : null,
+      lead: i === 0,
+    });
+    if (!closed) {
+      const cta = el('button', `btn ${i === 0 ? 'btn--primary' : 'btn--secondary'}`, `Choose ${o.name}`);
+      cta.type = 'button';
+      cta.addEventListener('click', () => openConfirm(o));
+      card.append(cta);
+    }
+    wrap.append(card);
+  });
+
+  const single = planCard({
+    name: 'Pay per visit',
+    price: zone.per_visit,
+    unit: 'per visit',
+    items: ['No subscription', `Up to ${cars(rules.vehicles_included)} per visit`],
+  });
+  single.append(el('div', 'label label--ink', 'Your current setup'));
+  wrap.append(single);
+}
+
+/* --- the commitment step -------------------------------------------------- */
+
+function readyToJoin() {
+  const ok = $('agree').checked;
+  $('cb-agree').classList.toggle('is-checked', ok);
+  $('cb-agree').classList.remove('is-error');
+  $('join').classList.toggle('is-disabled', !ok);
+  say('join-error', ok ? null : 'Tick the box above to continue.', false);
+}
+$('agree').addEventListener('change', readyToJoin);
+$('compare').addEventListener('click', () => show('offer'));
+
+function openConfirm(offer, notice) {
+  /* A tick belongs to the terms it was made under, so another plan at
+     another price starts unticked. */
+  if (picked !== offer) $('agree').checked = false;
+  picked = offer;
+  $('confirm-sub').textContent = `${offer.name} · ${offer.zone_name} · ${visits(offer.visits_included)} a month`;
+  $('confirm-price').textContent = offer.price;
+  $('confirm-covers').textContent = `Covers the delivery fee on ${visits(offer.visits_included)} a month, up to ${cars(data.rules.vehicles_included)} each. Fuel is always extra. Each additional vehicle is ${data.rules.extra_vehicle} a visit, and a motorhome is ${data.rules.motorhome}.`;
+  $('confirm-test').hidden = data.billing !== 'test';
+
+  $('terms-rows').replaceChildren(...offer.terms.map((t) => {
+    const row = el('div', 'terms__row');
+    row.append(el('div', 'label', t.label), el('div', null, t.text));
+    return row;
+  }));
+  const text = $('agree-text');
+  text.replaceChildren('I understand this is a ', el('b', null, 'monthly subscription that renews automatically'),
+    ` until I cancel, and that my card will be charged ${offer.price} each month.`);
+  $('join').textContent = `Start membership — ${offer.price}`;
+  readyToJoin();
+  show('confirm', notice);
+}
+
+$('join').addEventListener('click', async () => {
+  if (!$('agree').checked) {
+    $('cb-agree').classList.add('is-error');
+    say('join-error', 'Please confirm you understand the monthly renewal.');
+    $('agree').focus();
+    return;
+  }
+  const btn = $('join');
+  const was = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Starting…';
+  $('notice').hidden = true;
+  say('join-error', null);
+  const reply = await post('/api/membership/join', {
+    plan: picked.plan,
+    accepted_renewal: true,
+    expect_price_cents: picked.price_cents,
+    expect_cycle_start: picked.cycle_start,
+    expect_renews_on: picked.renews_on,
+  });
+  btn.disabled = false;
+  btn.textContent = was;
+  if (reply.status === 409) return startOver(reply.error);
+  if (reply.error) return say('join-error', reply.error, true, reply.support_phone);
+
+  const m = reply.membership;
+  data = { ...data, member: true, membership: m };
+  $('done-body').textContent = `${m.name}, ${visits(m.visits.included)} a month, starting today.`;
+  $('done-test').hidden = !reply.test_activation;
+  $('done-test').textContent = reply.message;
+  $('done-recap').replaceChildren(
+    el('li', null, `${m.price} per month`),
+    el('li', null, `Renews automatically. Next renewal ${m.renews_on_label}`),
+    el('li', null, 'Cancel any time in Account, then Membership')
+  );
+  drawMember();
+  show('done');
+});
+/* What was on screen is out of date: the price, the dates, or whether they
+   are a member at all. Nothing agreed to under the old terms carries over,
+   so load the real ones, clear the tick, and say why. */
+async function startOver(reason) {
+  const plan = picked.plan;
+  picked = null;
+  $('agree').checked = false;
+  readyToJoin();
+  try {
+    const res = await fetch('/api/membership');
+    if (res.status === 401) return location.replace('/app/');
+    if (!res.ok) return show('error', reason);
+    data = await res.json();
+  } catch { return show('error', reason); }
+  const offer = data.offers?.find((o) => o.plan === plan);
+  if (offer && data.billing !== 'unavailable') {
+    drawOffer();
+    openConfirm(offer, reason);
+  } else open(reason);
+}
+$('done-go').addEventListener('click', () => show('member'));
+
+/* --- the member ----------------------------------------------------------- */
+
+const CHIP = {
+  active: ['Active', 'chip--amber'],
+  cancelling: ['Cancelling', 'chip--cancelled'],
+  past_due: ['Payment issue', 'chip--problem'],
+  paused: ['On hold', 'chip--cancelled'],
+};
+
+function drawMember() {
+  const m = data.membership;
+  const onHold = m.state === 'past_due' || m.state === 'paused';
+  const rate = m.per_visit ? `${m.per_visit.price} in ${m.per_visit.zone_name}` : "your area's per-visit rate";
+
+  $('m-name').textContent = m.name;
+  $('m-chip').textContent = CHIP[m.state][0];
+  $('m-chip').className = `chip chip--status ${CHIP[m.state][1]}`;
+  $('m-price').textContent = [`${m.price} a month`, m.zone_name].filter(Boolean).join(' · ');
+  $('m-extras').hidden = !m.extras.length;
+  $('m-extras').textContent = m.extras.join(' · ');
+
+  $('m-problem').hidden = !onHold;
+  $('m-pay').hidden = m.state !== 'past_due';
+  if (onHold) {
+    $('m-problem-title').textContent = m.state === 'past_due' ? "We couldn't charge your card" : 'Your membership is on hold';
+    $('m-problem-body').textContent = `Your visits are on hold for now. Anything you book is charged per visit, ${rate}.`;
+  }
+
+  if (m.cancel_at_period_end) {
+    $('m-when-label').textContent = 'Ends';
+    $('m-when').textContent = m.cycle_end_label;
+    $('m-when-note').textContent = m.visits
+      ? "That's your last covered day. It won't renew."
+      : "It won't renew.";
+  } else {
+    $('m-when-label').textContent = 'Renews';
+    $('m-when').textContent = m.renewal_processing ? 'Your renewal is being processed' : m.renews_on_label;
+    $('m-when-note').textContent = m.is_test
+      ? 'Test membership. No card is charged, and it ends instead of renewing.'
+      : onHold ? '' : `Renews automatically at ${m.price} until you cancel.`;
+  }
+
+  $('m-visits').hidden = !m.visits;
+  if (m.visits) {
+    const { included, used, left, list } = m.visits;
+    $('m-used').textContent = `${used} of ${included} visits used`;
+    $('m-left').textContent = left
+      ? `${visits(left)} left to use by ${m.cycle_end_label}.`
+      : `You can still book. Until ${m.cycle_end_label}, each delivery is charged at the per-visit rate, ${rate}.`;
+    $('m-segments').replaceChildren(...Array.from({ length: included }, (_, i) => el('i', i < used ? 'is-used' : '')));
+    $('m-def').textContent = visitDefinition();
+    $('m-list').replaceChildren(...list.map((v) => {
+      const row = el('div', 'visitrow');
+      row.append(el('b', null, v.date_label), el('span', null, v.address), el('span', null, cars(v.vehicles)));
+      return row;
+    }));
+  }
+
+  $('resume').hidden = !m.can_resume;
+  $('to-cancel').hidden = m.cancel_at_period_end;
+  say('m-error', null);
+
+  const facts = [`Your membership stays on your account until ${m.cycle_end_label}.`];
+  if (m.visits) {
+    facts[0] = `Your membership stays active through ${m.cycle_end_label}.`;
+    if (m.visits.left) facts.push(`You still have ${visits(m.visits.left)} to use by then. Unused visits don't carry over.`);
+  }
+  facts.push(
+    "It won't renew after that.",
+    `You can still book any time and pay per visit, ${rate}.`,
+    `Changed your mind? You can resume until ${m.cycle_end_label}.`
+  );
+  $('cancel-facts').replaceChildren(...facts.map((f) => el('li', null, f)));
+}
+
+$('to-cancel').addEventListener('click', () => { say('cancel-error', null); show('cancel'); });
+$('keep').addEventListener('click', () => show('member'));
+
+async function change(btn, path, errorId, busy) {
+  const was = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = busy;
+  say(errorId, null);
+  const reply = await post(path);
+  btn.disabled = false;
+  btn.textContent = was;
+  if (reply.error) return say(errorId, reply.error, true, reply.support_phone);
+  data.membership = reply.membership;
+  drawMember();
+  show('member');
+}
+$('cancel').addEventListener('click', () => change($('cancel'), '/api/membership/cancel', 'cancel-error', 'Cancelling…'));
+$('resume').addEventListener('click', () => change($('resume'), '/api/membership/resume', 'm-error', 'Resuming…'));
+
+/* --- load ----------------------------------------------------------------- */
+
+/* The screen that fits `data`. */
+function open(notice) {
+  if (data.member) {
+    drawMember();
+    show('member', notice);
+  } else if (data.reason) {
+    const noAddress = data.reason === 'no_address';
+    $('none-body').textContent = noAddress
+      ? 'Prices depend on where we come to you. Add an address to see yours.'
+      : "We don't deliver to your address yet, so there's no membership to offer you there.";
+    $('none-cta').textContent = noAddress ? 'Add an address' : 'My addresses';
+    $('none-cta').href = noAddress ? '/app/location.html' : '/app/locations.html';
+    show('none', notice);
+  } else {
+    drawOffer();
+    show('offer', notice);
+  }
+}
+
+try {
+  const res = await fetch('/api/membership');
+  if (res.status === 401) location.replace('/app/');
+  else if (!res.ok) show('error');
+  else {
+    data = await res.json();
+    open();
+  }
+} catch { show('error'); }
+</script>
+</body>
+</html>
