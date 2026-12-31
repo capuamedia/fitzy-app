@@ -773,7 +773,8 @@ test('8: resuming is not claimed while an end date remains', async () => {
   await P.cancelMembershipAtPeriodEnd(env, 'm1');
   f.subs.get(member(env).stripe_subscription_id).cancel_at = 1798765432;
   assert.equal((await P.resumeMembership(env, 'm1')).error, 'still_ending');
-  assert.equal(member(env).cancel_at_period_end, 1);
+  // not after this cycle, but on that day; and Stripe is only asked, not nagged
+  assert.deepEqual([member(env).cancel_at_period_end, member(env).ends_on, member(env).cancel_wanted], [0, '2026-12-30', null]);
 });
 
 test('8: a card that cannot be charged leaves nothing behind and says why', async () => {
@@ -805,7 +806,7 @@ test('8: a lost join is looked up at Stripe, whenever it is asked about', async 
     addM2(env);
     if (next === 'job') {
       await P.reconcilePending(env);
-      assert.equal(member(env).status, landed ? 'active' : 'paused', name);
+      assert.equal(member(env).status, landed ? 'active' : ago === '-3 days' ? 'cancelled' : 'paused', name);
     } else {
       const r = await P.startMembership(env, next);
       const want = next === 'm1' ? null : landed ? 'already_member' : ago === '-3 days' ? null : 'needs_reconciling';
@@ -1307,7 +1308,7 @@ test('R7: nothing without an answer is missing from the list, and the job answer
     join: async (env, f, lost) => { f.next = [null, null, lost]; await P.startMembership(env, 'm1'); },
   };
   for (const [name, start] of Object.entries(cases)) for (const lost of ['before', 'after']) {
-    const { env, f } = joining();
+    const { env, f } = joining(); f.period = [Date.now() / 1000, Date.now() / 1000 + 30 * 86400].map(Math.floor);
     await start(env, f, lost);
     const has = async (s) => (await stuck(env, s)).some(([r]) => r === 'no_answer');
     assert.deepEqual([await has(0), await has(3600)], [true, false], name);
@@ -1318,7 +1319,7 @@ test('R7: nothing without an answer is missing from the list, and the job answer
     assert.deepEqual([report.waiting, report.errors], [0, 0], name);
     assert.equal(ledger(env).filter((l) => ['pending', 'unknown'].includes(l.status)).length, 0, name);
     assert.equal(f.lines().filter((l) => l.endsWith('/confirm') || l === 'POST /subscriptions').length, charges, 'the job never charges');
-    if (/refund/.test(name) || lost === 'after') assert.deepEqual(await stuck(env), [], `${name} ${lost}`);
+    if (/refund|join/.test(name) || lost === 'after') assert.deepEqual(await stuck(env), [], `${name} ${lost}`);
     else assert.equal((await stuck(env)).length, 1, `${name}: known not to be paid, so still listed`);
     // it has nothing left to do
     assert.equal((await P.reconcilePending(env)).checked, 0, name);
@@ -1333,7 +1334,7 @@ test('R7: what the list has on it', async () => {
   assert.deepEqual(await about("UPDATE orders SET status='cancelled'", charged), [['refund_due', 2999]]);
   assert.deepEqual(await about("UPDATE orders SET status='cancelled', cancellation_refund_cents=499, refund_status='due'", charged), [['refund_due', 499]]);
   assert.deepEqual(await about("UPDATE orders SET status='cancelled', cancellation_refund_cents=0", charged), []);
-  assert.deepEqual(await about("UPDATE orders SET status='cancelled', cancellation_refund_cents=0, cancellation_owed_cents=2500"), [['late_fee_unpaid', 2500]]);
+  assert.deepEqual(await about("UPDATE orders SET status='cancelled', cancellation_refund_cents=0, cancellation_owed_cents=2500"), [['late_fee_undecided', 2500]]);
   assert.deepEqual(await about("UPDATE orders SET status='delivered', fuel_total_cents=6000, settlement_method='card'"), [['fuel_unpaid', 6000]]);
   assert.deepEqual(await about("UPDATE orders SET status='delivered', fuel_total_cents=6000, settlement_method='mixed'"), []);
   assert.deepEqual(await about("UPDATE memberships SET status='cancelled', stripe_subscription_id='sub_x'"), [['subscription_not_ended', 5999]]);
@@ -1374,13 +1375,11 @@ test('R8: a subscription nobody wants is remembered until it is ended', async ()
   await P.reconcilePending(env);
   assert.deepEqual([subs(f), await stuck(env)], [['canceled'], [['membership_cancelled_after_payment', 5999]]]);
 
-  // the member's own cancel ends by itself, and Stripe saying it is over is enough
-  for (const sql of ["cancel_at_period_end=1, status='cancelled'", 'cancel_at_period_end=0']) {
-    const b = joining(); await P.startMembership(b.env, 'm1');
-    x(b.env, `UPDATE memberships SET ${sql}`);
-    if (!sql.startsWith('cancel_at_period_end=1')) await send(b.env, event('customer.subscription.deleted', { ...b.f.subs.get('sub_1'), status: 'canceled' }));
-    assert.deepEqual([await stuck(b.env), (await P.reconcilePending(b.env)).checked], [[], 0]);
-  }
+  // Stripe saying it is over is enough
+  const b = joining(); await P.startMembership(b.env, 'm1');
+  x(b.env, "UPDATE memberships SET status='cancelled'");
+  await send(b.env, event('customer.subscription.deleted', { ...b.f.subs.get('sub_1'), status: 'canceled' }));
+  assert.deepEqual([await stuck(b.env), (await P.reconcilePending(b.env)).checked], [[], 0]);
 });
 
 test('R9: the receipt says how much was paid and how much was not', async () => {
@@ -1543,5 +1542,319 @@ test('a lost refund is not repeated on top of one made by hand', async () => {
     assert.equal(Boolean((await P.settleFuelDifference(env, 'o1')).outcome_unknown), unknown);
     later(env); await P.reconcilePending(env);
     assert.deepEqual([f.held('o1'), pay(env)[1]], [4000, 'paid']);
+  }
+});
+
+/* ===========================================================================
+   Third review: memberships. tests/membership-fuzz.test.mjs looks for more.
+   =========================================================================== */
+
+const day = 86400;
+/** A member whose subscription began `ago` days ago, by the real clock. */
+async function joined(ago = 0) {
+  const j = joining(); const start = Math.floor(Date.now() / 1000) - ago * day;
+  j.f.period = [start, start + 30 * day];
+  assert.equal((await P.startMembership(j.env, 'm1')).ok, true);
+  j.sub = j.f.subs.get('sub_1');
+  return j;
+}
+const flag = (env) => member(env).cancel_at_period_end;
+const leaseOver = (env) => x(env, "UPDATE memberships SET change_lease_at=datetime('now','-5 minutes') WHERE change_lease IS NOT NULL");
+
+test('M1: a cancel pressed while a join has no answer reaches Stripe', async () => {
+  for (const how of ['cancel', 'own flag']) for (const news of ['job', 'invoice', 'update']) {
+    const { env, f } = joining(); const now = Math.floor(Date.now() / 1000); f.period = [now, now + 30 * day];
+    f.next = [null, null, 'after'];
+    await P.startMembership(env, 'm1');
+    if (how === 'cancel') {
+      f.next = ['before'];
+      const r = await P.cancelMembershipAtPeriodEnd(env, 'm1');
+      assert.deepEqual([r.ok, r.error, r.outcome_unknown, flag(env)], [false, 'not_done_yet', true, 0]);
+      assert.match(r.message, /isn't done yet/);
+    } else x(env, "UPDATE memberships SET cancel_at_period_end=1");
+    later(env);
+    if (news === 'job') await P.reconcilePending(env);
+    if (news === 'invoice') {
+      const i = invoice('in_1', '2026-01-31T20:00Z', '2026-02-28T20:00Z'); i.lines.data[0].period = { start: now, end: now + 30 * day };
+      assert.equal((await send(env, event('invoice.paid', i))).status, 200);
+    }
+    if (news === 'update') assert.equal((await send(env, event('customer.subscription.updated', { ...f.subs.get('sub_1') }))).status, 200);
+    assert.deepEqual([f.subs.get('sub_1').cancel_at_period_end, flag(env), member(env).cancel_wanted], [true, 1, null], `${how} ${news}`);
+    if (news !== 'update') assert.equal(member(env).status, 'active');
+  }
+  // or closes it, if there never was one
+  const { env, f } = joining(); f.next = [null, null, 'before'];
+  await P.startMembership(env, 'm1'); later(env);
+  assert.equal((await P.cancelMembershipAtPeriodEnd(env, 'm1')).status, 'ended');
+  assert.deepEqual([member(env).status, f.subs.size, await stuck(env)], ['cancelled', 0, []]);
+});
+
+test('M1: our own flag is not proof that Stripe will stop', async () => {
+  const { env, f } = await joined(31);
+  // closed here with the flag set, and never told to Stripe
+  x(env, "UPDATE memberships SET cancel_at_period_end=1, status='cancelled'");
+  assert.deepEqual((await stuck(env)).map((r) => r[0]), ['subscription_ending']);
+  x(env, "UPDATE memberships SET cycle_end=date('now','-9 days')");
+  assert.deepEqual((await stuck(env)).map((r) => r[0]), ['subscription_not_ended']);
+  // no second one meanwhile
+  addM2(env); f.next = ['before'];
+  assert.equal((await P.startMembership(env, 'm2')).error, 'needs_reconciling');
+  await P.reconcilePending(env);
+  assert.deepEqual([subs(f), (await stuck(env)).filter((r) => r[0] !== 'join_failed')], [['canceled'], [['membership_cancelled_after_payment', 5999]]]);
+  assert.equal((await P.startMembership(env, 'm2')).ok, true);
+  assert.deepEqual(subs(f), ['canceled', 'active']);
+});
+
+test('M1: one on its last day is left for Stripe to end, and is ended at once for somebody joining again', async () => {
+  const { env, f, sub } = await joined(29.5);
+  assert.equal((await P.cancelMembershipAtPeriodEnd(env, 'm1')).status, 'ending');
+  x(env, "UPDATE memberships SET status='cancelled'");
+  await P.reconcilePending(env);
+  assert.deepEqual([sub.status, (await stuck(env)).map((r) => r[0])], ['active', ['subscription_ending']]);
+  addM2(env);
+  assert.equal((await P.startMembership(env, 'm2')).ok, true);
+  assert.deepEqual([subs(f), await stuck(env)], [['canceled', 'active'], []]);
+});
+
+test('M2: an end date from the dashboard is kept, and closes nothing early', async () => {
+  const { env, sub } = await joined(5);
+  sub.cancel_at = sub.items.data[0].current_period_end + 40 * day;
+  await send(env, event('customer.subscription.updated', { ...sub }));
+  const far = member(env);
+  assert.deepEqual([far.cancel_at_period_end, far.status, far.ends_on > far.cycle_end], [0, 'active', true]);
+  // it renews, and that is its last cycle
+  const [p] = sub.items.data; p.current_period_start = p.current_period_end; p.current_period_end = sub.cancel_at;
+  const i = invoice('in_2', '2026-01-31T20:00Z', '2026-02-28T20:00Z');
+  i.lines.data[0].period = { start: p.current_period_start, end: p.current_period_end };
+  await send(env, event('invoice.paid', i));
+  const last = member(env);
+  assert.deepEqual([last.cancel_at_period_end, last.status, last.ends_on], [1, 'active', last.cycle_end]);
+});
+
+test('M2: a resume Stripe did and we did not hear is read back', async () => {
+  for (const news of ['job', 'event']) {
+    const { env, f, sub } = await joined();
+    await P.cancelMembershipAtPeriodEnd(env, 'm1');
+    f.next = [null, 'after'];
+    assert.equal((await P.resumeMembership(env, 'm1')).error, 'not_done_yet');
+    assert.deepEqual([flag(env), (await stuck(env)).map((r) => r[0])], [1, ['resume_unconfirmed']]);
+    const update = event('customer.subscription.updated', { ...sub });
+    // too soon: that request could still be on its way
+    assert.equal((await send(env, update)).status, 500);
+    leaseOver(env);
+    if (news === 'job') await P.reconcilePending(env); else assert.equal((await send(env, update)).status, 200);
+    assert.deepEqual([flag(env), sub.cancel_at_period_end, await stuck(env)], [0, false, []]);
+  }
+});
+
+test('M3: a cancel that did not get through is sent by the job; a resume is not', async () => {
+  for (const lost of ['before', 'after', 401, 409, 500]) for (const at of [0, 1, 2]) {
+    const { env, f, sub } = await joined();
+    f.next = [...Array(at).fill(null), lost];          // the look, the write, the look after it
+    const r = await P.cancelMembershipAtPeriodEnd(env, 'm1');
+    assert.deepEqual([r.ok, r.error, r.outcome_unknown, flag(env)], [false, 'not_done_yet', true, 0], `${lost} ${at}`);
+    leaseOver(env); f.next = [];
+    assert.equal((await P.reconcilePending(env)).waiting, 0);
+    assert.deepEqual([sub.cancel_at_period_end, flag(env), await stuck(env)], [true, 1, []], `${lost} ${at}`);
+  }
+  const { env, f, sub } = await joined();
+  await P.cancelMembershipAtPeriodEnd(env, 'm1');
+  f.next = [null, 'before']; await P.resumeMembership(env, 'm1');
+  leaseOver(env); await P.reconcilePending(env);
+  assert.deepEqual([sub.cancel_at_period_end, flag(env), await stuck(env)], [true, 1, []]);
+});
+
+test('M3: what is returned is what Stripe says afterwards, not what it was told', async () => {
+  const { env, f, sub } = await joined();
+  // somebody in the dashboard, between the write and the look
+  f.next = [null, () => { sub.cancel_at_period_end = false; }];
+  const r = await P.cancelMembershipAtPeriodEnd(env, 'm1');
+  assert.deepEqual([r.ok, flag(env)], [false, 0]);
+  assert.equal(member(env).cancel_wanted, 1);
+});
+
+test('6a: a join that got no further than looking up the plan is on the ledger', async () => {
+  for (const lost of ['before', 500, 401]) {
+    const { env, f } = joining(); f.next = [lost];
+    const r = await P.startMembership(env, 'm1');
+    assert.deepEqual([r.ok, r.error, Boolean(r.outcome_unknown)], [false, 'not_started', false]);
+    assert.deepEqual(rows(env), [['subscription', 1, 'failed', 5999]]);
+    assert.equal((await P.startMembership(env, 'm1')).ok, true);
+    assert.equal(f.subs.size, 1);
+  }
+  // when an earlier try may have gone through, this one says nothing about it
+  const { env, f } = joining(); f.next = [null, null, 'before'];
+  await P.startMembership(env, 'm1');
+  f.next = [null, 'before'];
+  assert.equal((await P.startMembership(env, 'm1')).outcome_unknown, true);
+  assert.equal(ledger(env)[0].status, 'unknown');
+});
+
+test('6b: abandoning is only for a charge that was tried and failed', async () => {
+  const env = setup(); fakeStripe();
+  x(env, 'UPDATE orders SET booking_total_cents=0, tip_cents=0'); cancelOrder(env, 0, 2500);
+  assert.equal((await P.abandonBooking(env, 'o1')).error, 'not_abandonable');
+  assert.equal(order(env).cancellation_owed_cents, 2500);
+  // declined, kept, and then cancelled late by the customer
+  const b = setup(); const f = fakeStripe(); f.behaviour.pm_1 = 'decline';
+  await P.chargeBookingForOrder(b, 'o1'); cancelOrder(b, 499); x(b, 'UPDATE orders SET cancellation_fee_cents=2500');
+  assert.equal((await P.abandonBooking(b, 'o1')).error, 'not_abandonable');
+  // never tried
+  const c = setup(); fakeStripe(); cancelOrder(c);
+  assert.equal((await P.abandonBooking(c, 'o1')).error, 'not_abandonable');
+  // no card to try
+  const d = setup(); fakeStripe(); x(d, 'UPDATE users SET stripe_payment_method_id=NULL');
+  assert.equal((await P.chargeBookingForOrder(d, 'o1')).error, 'no_card'); cancelOrder(d);
+  assert.equal((await P.abandonBooking(d, 'o1')).status, 'nothing_charged');
+});
+
+test('5: settleIfCancelled answers like everything else', async () => {
+  const off = setup({}); cancelOrder(off, 2999);
+  assert.deepEqual(await P.settleIfCancelled(off, 'o1'), { ...S.DISABLED, booking: null, fuel: null });
+  const { env, f } = await bookedAndCancelled(2999);
+  f.next = ['before'];
+  let r = await P.settleIfCancelled(env, 'o1');
+  assert.deepEqual([r.ok, r.error, r.outcome_unknown, r.booking.error], [false, 'outcome_unknown', true, 'outcome_unknown']);
+  f.refundFails = 400;
+  r = await P.settleIfCancelled(env, 'o1');
+  assert.deepEqual([r.ok, r.error, Boolean(r.outcome_unknown), typeof r.message], [false, 'refund_refused', false, 'string']);
+  r = await P.settleIfCancelled(env, 'o1');
+  assert.deepEqual([r.ok, r.status, r.booking.ok, r.fuel], [true, 'settled', true, null]);
+  assert.equal(await P.settleIfCancelled(setup(), 'o1'), null);
+});
+
+test('6c: fuelState is worked out from the money, not the last status', async () => {
+  const env = setup(); const f = fakeStripe();
+  const at_ = async () => { const s = await P.fuelState(env.DB, 'o1'); return [s.state, s.total_cents, s.held_cents, s.owed_cents, s.over_cents]; };
+  assert.deepEqual(await at_(), ['not_settled', null, 0, 0, 0]);
+  deliver(env); assert.deepEqual(await at_(), ['owed', 6000, 0, 6000, 0]);
+  f.behaviour.pm_1 = 'decline'; await P.chargeFuelForOrder(env, 'o1');
+  assert.deepEqual(await at_(), ['failed', 6000, 0, 6000, 0]);
+  f.behaviour.pm_1 = null; await P.chargeFuelForOrder(env, 'o1');
+  assert.deepEqual(await at_(), ['paid', 6000, 6000, 0, 0]);
+  deliver(env, 9000);
+  assert.equal(pay(env)[1], 'paid', 'the status alone is out of date');
+  assert.deepEqual(await at_(), ['owed', 9000, 6000, 3000, 0]);
+  deliver(env, 5000); assert.deepEqual(await at_(), ['over', 5000, 6000, 0, 1000]);
+  f.next = [null, 'before']; await P.settleFuelDifference(env, 'o1');
+  assert.equal((await at_())[0], 'processing');
+  later(env); await P.settleFuelDifference(env, 'o1'); await P.settleFuelDifference(env, 'o1');
+  cash(env); await P.settleFuelDifference(env, 'o1');
+  assert.deepEqual(await at_(), ['nothing_due', 0, 0, 0, 0]);
+  x(env, "UPDATE orders SET fuel_payment_status='settled_outside'"); assert.equal((await at_())[0], 'settled_outside');
+  assert.equal(await P.fuelState(env.DB, 'nope'), null);
+});
+
+test('a pending refund counts as sent', async () => {
+  const { env, f } = await bookedAndCancelled(2999); f.refundsPend = true;
+  assert.equal((await P.refundBookingForCancellation(env, 'o1')).ok, true);
+  assert.equal((await P.refundBookingForCancellation(env, 'o1')).already, true);
+  assert.deepEqual([f.refunds.length, order(env).refund_status], [1, 'issued']);
+});
+
+test('M3: overlapping cancels and resumes leave our flag as Stripe has it', async () => {
+  const { env, sub, f } = await joined();
+  // resumed from another tab while the cancel is at Stripe: told to wait, and not forgotten
+  let second;
+  f.next = [null, async () => { second = await P.resumeMembership(env, 'm1'); }];
+  const first = await P.cancelMembershipAtPeriodEnd(env, 'm1');
+  assert.deepEqual([second.error, first.ok, first.error], ['not_done_yet', false, 'membership_changed']);
+  assert.deepEqual([sub.cancel_at_period_end, flag(env), member(env).cancel_wanted], [false, 0, null]);
+  for (let k = 0; k < 20; k += 1) {
+    await Promise.all([P.cancelMembershipAtPeriodEnd(env, 'm1'), P.resumeMembership(env, 'm1'), P.cancelMembershipAtPeriodEnd(env, 'm1')]);
+    assert.equal(Boolean(flag(env)), sub.cancel_at_period_end);
+  }
+});
+
+test('M1: two sign-ups at once make one subscription', async () => {
+  const { env, f } = joining(); addM2(env);
+  const both = await Promise.all([P.startMembership(env, 'm1'), P.startMembership(env, 'm2')]);
+  assert.deepEqual([both.filter((r) => r.ok).length, f.subs.size], [1, 1]);
+});
+
+test('M3: a renewal nobody told us about is found by the job', async () => {
+  const { env, sub } = await joined(35);
+  assert.ok(member(env).cycle_end < new Date().toISOString().slice(0, 10));
+  const [p] = sub.items.data; p.current_period_start += 30 * day; p.current_period_end += 30 * day;
+  await P.reconcilePending(env);
+  assert.ok(member(env).cycle_end > new Date().toISOString().slice(0, 10));
+  assert.equal((await P.reconcilePending(env)).checked, 0);
+});
+
+/* ------------------------------------- found by the review of the wiring --- */
+
+test('A: a cancelled order whose charge could still be paid is listed, whatever refund_status says', async () => {
+  for (const how of ['approve', 'decline']) for (const refund_status of ['NULL', "'not_applicable'"]) {
+    const env = setup(); const f = fakeStripe(); f.behaviour.pm_1 = how;
+    await P.chargeBookingForOrder(env, 'o1');
+    x(env, `UPDATE orders SET status='cancelled', refund_status=${refund_status}`);
+    if (how === 'decline') { f.next = ['before']; assert.equal((await P.abandonBooking(env, 'o1')).outcome_unknown, true); }
+    assert.deepEqual(await stuck(env), [['cancelled_not_called_off', 2999]], `${how} ${refund_status}`);
+    await P.reconcilePending(env);
+    assert.deepEqual([f.intents.get('pi_1').status, await stuck(env)], ['canceled', []]);
+  }
+});
+
+test('B: a cancel that lands at any point of a charge is settled before the charge returns', async () => {
+  // which request it lands on: making the intent, or charging it; first time, or a retry on the same intent
+  for (const retry of [false, true]) for (const at of [0, 1]) for (const lost of [false, true]) {
+    const env = setup(); const f = fakeStripe();
+    if (retry) { f.behaviour.pm_1 = 'decline'; await P.chargeBookingForOrder(env, 'o1'); f.behaviour.pm_1 = null; }
+    f.next = [...Array(at).fill(null), async () => { cancelOrder(env, 2499); if (lost) throw new Error('socket'); }];
+    const r = await P.chargeBookingForOrder(env, 'o1');
+    const name = `${retry} ${at} ${lost}`;
+    if (r.outcome_unknown) {
+      assert.ok((await stuck(env)).length, name);
+      later(env); await P.reconcilePending(env);
+    } else assert.deepEqual([r.error, typeof r.settled], ['order_cancelled', 'object'], name);
+    const paid_ = f.intents.get('pi_1').amount_received > 0;
+    assert.equal(f.held('o1'), paid_ ? 500 : 0, name);
+    assert.ok(paid_ || f.intents.get('pi_1').status === 'canceled' || !f.lines().includes('POST /payment_intents/pi_1/confirm'), name);
+  }
+  // paid already, on an attempt we thought had failed, and cancelled as we find out
+  const env = setup(); const f = fakeStripe(); f.behaviour.pm_1 = 'approve';
+  await P.chargeBookingForOrder(env, 'o1');
+  f.next = [() => cancelOrder(env, 2499)];
+  Object.assign(f.intents.get('pi_1'), { status: 'succeeded', amount_received: 2999 });
+  const r = await P.chargeBookingForOrder(env, 'o1');
+  assert.deepEqual([r.error, r.settled.ok, f.held('o1'), order(env).refund_status], ['order_cancelled', true, 500, 'issued']);
+  // and if the refund cannot be sent there and then, it is listed
+  const b = setup(); const g = fakeStripe(); g.behaviour.pm_1 = 'approve';
+  await P.chargeBookingForOrder(b, 'o1');
+  Object.assign(g.intents.get('pi_1'), { status: 'succeeded', amount_received: 2999 });
+  g.next = [() => cancelOrder(b, 2499), 'before'];
+  const q = await P.chargeBookingForOrder(b, 'o1');
+  assert.deepEqual([q.error, q.settled.outcome_unknown, await stuck(b)], ['order_cancelled', true, [['refund_due', 2499]]]);
+});
+
+test('C: a late fee on a booking that was never paid is not listed as a debt', async () => {
+  const fee = async (total, owed, sql = '', pm = null) => {
+    const env = setup(); const f = fakeStripe(); f.behaviour.pm_1 = pm;
+    x(env, `UPDATE orders SET booking_total_cents=${total}, tip_cents=0`);
+    if (total) await P.chargeBookingForOrder(env, 'o1');
+    cancelOrder(env, 0, owed); x(env, `UPDATE orders SET cancellation_fee_cents=2500 ${sql}`);
+    await P.refundBookingForCancellation(env, 'o1');
+    return stuck(env);
+  };
+  assert.deepEqual(await fee(1000, 1500, '', 'decline'), [['late_fee_undecided', 2500]]);
+  assert.deepEqual(await fee(2999, 0, '', 'approve'), [['late_fee_undecided', 2500]]);
+  assert.deepEqual(await fee(1000, 1500), [['late_fee_unpaid', 1500]]);
+  assert.deepEqual(await fee(0, 2500), [['late_fee_unpaid', 2500]]);
+  assert.deepEqual(await fee(2999, 0), []);
+});
+
+test('D: one order can be asked about without reading the others', async () => {
+  const env = setup(); const f = fakeStripe(); f.behaviour.pm_1 = 'decline'; deliver(env); await P.chargeFuelForOrder(env, 'o1');
+  x(env, `INSERT INTO orders (id,user_id,location_id,zone_id,delivery_date,window_start,window_end,address_snapshot,booking_total_cents,status,fuel_total_cents,settlement_method)
+    VALUES ('o2','u1','l1',2,'2026-12-30','09:00','13:00','{}',2999,'delivered',4000,'card')`);
+  const seen = []; const { batch, prepare } = env.DB;
+  env.DB.prepare = (q) => { seen.push(q); return prepare(q); };
+  const ask = async (orderId) => (await P.paymentsNeedingAttention(env.DB, { olderThanSeconds: 0, orderId })).map((r) => [r.reason, r.order_id, r.amount_cents]).sort();
+  assert.deepEqual(await ask('o1'), [['booking_unpaid', 'o1', 2999], ['fuel_unpaid', 'o1', 6000]]);
+  assert.deepEqual(await ask('o2'), [['booking_unpaid', 'o2', 2999], ['fuel_unpaid', 'o2', 4000]]);
+  assert.ok(batch);
+  for (const q of seen) {
+    const plan = env.DB.raw.prepare(`EXPLAIN QUERY PLAN ${q}`).all('o1', 200).map((p) => p.detail).join('; ');
+    assert.doesNotMatch(plan, /SCAN (o|b|orders|payments|c)\b/, `${q}\n${plan}`);
   }
 });

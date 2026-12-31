@@ -397,16 +397,25 @@ export async function listRefunds(env, paymentIntentId) {
 /** The parts of a subscription the app acts on. */
 export function readSubscription(sub) {
   const item = sub.items?.data?.[0];
+  const periodEnd = item?.current_period_end ?? null;
+  // The dashboard can give one an end date instead of the flag. That can be
+  // months away, and until then it goes on renewing.
+  const ends = [sub.cancel_at, sub.cancel_at_period_end ? periodEnd : null].filter(Boolean);
+  const endsAt = ends.length ? Math.min(...ends) : null;
   return {
     id: sub.id,
     status: sub.status,
     customer: sub.customer,
     membership_id: sub.metadata?.membership_id ?? null,
-    // The Stripe dashboard can schedule an end with a date instead of the flag.
-    cancel_at_period_end: Boolean(sub.cancel_at_period_end || sub.cancel_at),
+    /** It has an end, whenever that is. */
+    ending: Boolean(sub.cancel_at_period_end || sub.cancel_at),
+    ends_at: endsAt,
+    /** This is the last period: it will not renew. */
+    cancel_at_period_end: Boolean(sub.cancel_at_period_end
+      || (sub.cancel_at && periodEnd && sub.cancel_at <= periodEnd)),
     // On the item, not the subscription, since the basil API release.
     period_start: item?.current_period_start ?? null,
-    period_end: item?.current_period_end ?? null,
+    period_end: periodEnd,
     ended_at: sub.ended_at ?? null,
   };
 }
@@ -522,7 +531,7 @@ export const cancelSubscriptionAtPeriodEnd = (env, id) => setCancel(env, id, tru
  */
 export async function resumeSubscription(env, id) {
   const r = await setCancel(env, id, false);
-  if (!r.ok || !r.cancel_at_period_end) return r;
+  if (!r.ok || !r.ending) return r;
   return {
     ...r, ok: false, error: 'still_ending',
     message: 'We could not restart your membership here. Call us and we will do it for you.',

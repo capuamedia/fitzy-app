@@ -13,13 +13,13 @@ file says where each call goes and what to do with every answer.
 | `functions/api/stripe/webhook.js` | `POST /api/stripe/webhook`, the only route without a session |
 | `functions/api/payments/*` | `config`, `setup-intent`, `method` for the card screen |
 | `public/app/payment.html` | The card screen |
-| `migrations/0004_payments.sql`, `0007_payments_integrity.sql` | Columns, the `payments` ledger and the rules it keeps |
-| `tests/payments.test.mjs`, `tests/payments-fuzz.test.mjs` | `node --test tests/*.test.mjs` |
+| `migrations/0004_payments.sql`, `0007_payments_integrity.sql`, `0008_membership_changes.sql` | Columns, the `payments` ledger and the rules it keeps |
+| `tests/payments.test.mjs`, `payments-fuzz`, `membership-fuzz` | `node --test tests/*.test.mjs` |
 
-**Apply 0007 before deploying this code.** The order screen reads its
-`payment_holdings` view.
+**Apply 0007 and 0008 before deploying this code.** The order screen reads a
+view from 0007, and the ops list reads columns from 0008.
 
-## Five rules for calling these
+## Six rules for calling these
 
 1. **Only call functions in `payments.js`.** Never build a charge or a refund
    from `stripe.js`, and never write to `payments` or to a `_payment_status`
@@ -28,9 +28,13 @@ file says where each call goes and what to do with every answer.
    `outcome_unknown`, stop: the job finds out (see below).
 3. **Never undo anything on `outcome_unknown`.** It is not a failure. Do not
    cancel the order, do not tell the customer it failed, do not try another way.
-4. **Commit your own change first, then call.** Every function reads the order
+4. **A thrown error is `outcome_unknown`.** These functions return refusals; they
+   throw only when the database does, and that can be after the card was charged.
+   Never cancel a booking, a join or anything else in a `catch`. Answer "we are
+   still confirming this" and leave it to the job.
+5. **Commit your own change first, then call.** Every function reads the order
    from the database.
-5. **These functions trust the id you pass.** The route must already have
+6. **These functions trust the id you pass.** The route must already have
    checked that it belongs to the signed-in user, or that the caller is the owner.
 
 Calling something twice is harmless. It never charges twice, and says
@@ -52,6 +56,10 @@ always safe to show a customer.
 | `below_minimum` | booking, fuel, late fee | Under 50 cents, which Stripe will not charge. Let go. | Continue | Nothing |
 | `settled_outside` | booking, fuel, cancel | Dealt with before payments were on | Continue | Nothing |
 | `nothing_charged` | cancel, abandon | The booking was never paid. The pending charge is dead. | Continue | "Nothing was charged" |
+| `settled` | `settleIfCancelled` | Every part of a cancelled order is as it should be. `booking` and `fuel` have the details. | Continue | The cancelled order |
+| `ending` | `cancelMembershipAtPeriodEnd` | **Stripe has confirmed** it will not renew | Say it is cancelled, and until when | "Your membership ends on..." |
+| `renewing` | `resumeMembership` | Stripe has confirmed it will renew | Continue | Renews on... |
+| `ended` | `cancelMembershipAtPeriodEnd` | It was over already, or had never started. The row is `cancelled`. | Continue | No membership |
 | `nothing_due` | cancel, late fee | Paid, and the terms return nothing; or no fee is owed | Continue | The cancellation terms |
 
 ### Nothing has gone wrong yet
@@ -61,8 +69,12 @@ always safe to show a customer.
 | `payments_disabled` (`disabled: true`) | all | No keys. Nothing was done. | Carry on as the app does today | Never "paid" |
 | `authentication_required` with `requires_action: true` and a `client_secret` | booking | The bank wants the customer to approve it | Keep the order. The page calls `stripe.handleNextAction({ clientSecret })`. Asking again returns the same approval. | The bank's own screen |
 | `in_flight` (`outcome_unknown: true`) | all | Another request is doing this right now | Stop. Do not call again in this request. | "That payment is already going through." |
-| `outcome_unknown` | all | We asked Stripe and did not hear. The money may have moved. | Stop, keep everything as it is. **`reconcilePending` retries it**, not the caller. A person may press the button again. | Customer: booked, payment being confirmed. Ops: `no_answer` once it is an hour old. |
-| `needs_reconciling` (`outcome_unknown: true`) | `startMembership` | An earlier membership of theirs may still turn out to have started | **Do not call again and do not insert another row.** Mark the new row `cancelled`. The job settles the earlier one. | "We are still checking on an earlier sign-up. Please try again later." |
+| `outcome_unknown` | booking | We asked Stripe and did not hear. The money may have moved. | Keep the order and stop. **`reconcilePending` finds out**, not the caller. | "You're booked. We're still confirming your payment." |
+| `outcome_unknown` | fuel, late fee | The same | Keep the delivery settled and stop. Pressing retry later is safe. | Ops: payment being confirmed, then `no_answer` once it is an hour old |
+| `outcome_unknown` | refunds, `abandonBooking`, `settleIfCancelled` | A refund or a calling-off may or may not have gone through | The cancellation stands. Stop; the job finishes it. | "Refund due" |
+| `outcome_unknown` | `startMembership` | They may be a member, and paying | Leave the row `paused` and stop. Do not insert another. | "We're still confirming your membership." |
+| `not_done_yet` (`outcome_unknown: true`) | cancel or resume a membership | Stripe has **not** confirmed it. A cancel is remembered and the job keeps sending it; a resume is not. | Change nothing yourself, and do not write our own flag. Answer with an error, not a success. | `message`: "That isn't done yet. Please try again in a few minutes." **Never "cancelled".** |
+| `needs_reconciling` (`outcome_unknown: true`) | `startMembership` | An earlier membership of theirs may still be running at Stripe | **Do not call again and do not insert another row.** Mark the new row `cancelled`. The job settles the earlier one. | "We are still closing an earlier membership. Please try again later." |
 
 ### It was refused, and nothing was charged
 
@@ -72,13 +84,18 @@ always safe to show a customer.
 | `authentication_required` **without** `client_secret` | fuel, late fee | The same as a decline. There is no screen to approve these on. | "Replace your card", then ops retries |
 | `no_card` | charges, join | Send them to `/app/payment.html`. For fuel, leave it unpaid. | `message` |
 | `card_needs_approval` | join | Mark the row `cancelled` | `message`: use another card |
-| `order_cancelled` | booking, fuel | The order was cancelled first, or while it was being charged. Anything taken has gone back or is listed. Nothing to do. | The cancelled order |
+| `order_cancelled` | booking, fuel | The order was cancelled first, or while it was being charged. It has been settled before this returns: anything taken has gone back or is recorded as due and listed. `settled` says which. Nothing to do. | The cancelled order |
 | `order_changed` | booking, fuel, late fee, refunds | It kept changing under us. Reload the order. **A person** may try again; code must not. | "This order just changed. Please try again." |
 | `not_settled` | fuel | Record the gallons first | Ops only |
 | `order_not_cancelled` | cancel, abandon, late fee | A bug in the caller. Mark it cancelled first. | Never |
 | `already_paid` | `abandonBooking` | It was paid, so its cancellation terms apply. Go through the normal cancel. | "...its cancellation terms apply." |
+| `not_started` | join | We could not reach Stripe, and nothing was sent. Mark the row `cancelled`. | `message`: try again |
+| `not_abandonable` | `abandonBooking` | No charge was tried and refused, or the order was cancelled on its terms. Nothing was changed. Go through the normal cancel. | "...cancellation terms, so they apply." |
 | `already_member`, `membership_cancelled`, `membership_changed`, `not_waiting` | join | Mark the new row `cancelled`, unless it already is. `not_waiting` means the row is not `paused`: it was never sold, so it must not be billed. | `message` |
-| `no_subscription`, `membership_cancelled` | cancel or resume a membership | No subscription: write our own flag, as the app does today. Ended: nothing. | `message` |
+| `no_subscription` | cancel or resume a membership | It was given away, not sold, and nothing is on its way that could bill for it. **Only then** write our own `cancel_at_period_end`, as the app does today. Every other result, including `not_done_yet`, means leave that column alone. | The app's own words |
+| `membership_cancelled` | cancel or resume a membership | It has ended. Nothing to do. | `message` |
+| `membership_changed` | cancel or resume a membership | Somebody asked for the opposite at the same moment, or changed it in the dashboard. Reload and show what the row says. | `message` |
+| any other code | cancel or resume a membership | Stripe refused. A cancel is still remembered, sent again by the job, and listed. | `message`, and not "cancelled" |
 | `still_ending` | resume | Leave it. It has an end date set in the Stripe dashboard. | "Call us and we will do it for you." |
 | `no_such_order`, `no_such_membership` | all | 404 | 404 |
 
@@ -99,10 +116,11 @@ what this call moved.
 
 **`reconcilePending(env)`** is for a scheduled job, every 15 minutes. It asks
 Stripe what became of every request that had no answer, sends refunds that are
-due, calls off charges on cancelled orders, and ends subscriptions that should
-not exist. It is safe to run twice at once. **It never charges anybody.** A
-charge that turns out not to have happened becomes `failed` and waits for a
-person. It returns `{ checked, settled, waiting, errors }`.
+due, calls off charges on cancelled orders, passes on membership cancellations
+Stripe has not confirmed, and ends subscriptions that should not exist. It is
+safe to run twice at once. **It never charges anybody, and never turns a
+renewal back on.** A charge that turns out not to have happened becomes
+`failed` and waits for a person; a join that did is closed. It returns `{ checked, settled, waiting, errors }`.
 
 Nothing calls it yet. Pages has no scheduled functions, so it needs a small
 Worker with a cron trigger and the same D1 binding and secrets, or an
@@ -111,7 +129,8 @@ Webhooks settle most lost answers on their own, but not all.
 
 **`paymentsNeedingAttention(env.DB, { olderThanSeconds = 3600 })`** is the ops
 list. Anything about money that is stuck is in it; if something is stuck and
-is not, that is a bug.
+is not, that is a bug. Add `orderId` for one order's page: it reads that order
+and no others.
 
 | `reason` | What it is | What to do |
 |---|---|---|
@@ -124,10 +143,14 @@ is not, that is a bug.
 | `refund_due` | Cancelled, and not all of the refund has been sent | The job sends it |
 | `refund_failed` | Refused, or it bounced. The customer does **not** have the money. | Dashboard, then retry |
 | `refund_blocked` | What could not be returned, with the charge | As above. Closes itself when the refund goes through. |
+| `late_fee_undecided` | A late cancel of a booking that was **never paid**. The amount is the whole fee. | **Nothing.** Not a debt until the client decides (see Open decisions). |
 | `late_fee_unpaid` | A late fee the booking did not cover | `chargeCancellationFee`. To waive it, set `cancellation_owed_cents = 0`. |
 | `cancelled_not_called_off` | Cancelled, and its charge could still be paid | The job calls it off |
 | `join_failed` | A `paused` membership whose payment did not go through | Mark it `cancelled` |
-| `subscription_not_ended` | The membership ended here and **may still be billing** | The job ends it. If it stays, end it in the dashboard. |
+| `subscription_ending` | A cancelled membership in its last hours. Stripe has agreed to end it and has not said it has. | Nothing. It clears within a day or so. |
+| `subscription_not_ended` | The membership ended here and **is still billing, or may be** | The job ends it. If it stays, end it in the dashboard. |
+| `cancel_unconfirmed` | A member asked to cancel and Stripe has not confirmed it. **They will be billed again** if it stays. | The job keeps sending it. If it stays, do it in the dashboard. |
+| `resume_unconfirmed` | A member asked to resume and we do not know if it worked | The job finds out. If it did not, they were told to press it again. |
 | `membership_cancelled_after_payment` | A month was paid for on a membership that had ended | Decide whether to refund it |
 | `unexpected_payment` | A payment with our order id on it that we did not send | Dashboard |
 | `amount_mismatch` | The event gave a different amount from the one we asked for | Dashboard |
@@ -137,6 +160,29 @@ Rows from `payment_reviews` stay until somebody closes them:
 `UPDATE payment_reviews SET resolved_at = datetime('now') WHERE reason = ? AND stripe_id = ?`.
 `unpaidFuel(env.DB)` is the fuel part with names and phone numbers.
 
+### Showing one order's fuel: `fuelState`
+
+**Do not trust `fuel_payment_status = 'paid'` on its own.** It is written when a
+payment function runs, so after ops corrects the gallons it says `paid` until
+the difference is settled. `fuelState(env.DB, orderId)` works it out from the
+money. Null if there is no such order.
+
+```
+{ state, total_cents, held_cents, owed_cents, over_cents }
+```
+
+| `state` | Meaning |
+|---|---|
+| `paid` | The card has paid what the fuel came to |
+| `owed` | It has not, and `owed_cents` is the difference. Not tried yet. |
+| `failed` | The same, and the last try was refused |
+| `over` | `over_cents` is due back to the customer |
+| `processing` | A charge or refund has no answer. The figures may be about to change. |
+| `nothing_due` | Paid in cash, or not delivered. Nothing is held. |
+| `not_settled` | No gallons recorded yet |
+| `reopened` | Paid, then reopened. `held_cents` is waiting for a new total. |
+| `settled_outside` | Dealt with before payments were on |
+
 ## Wiring
 
 | When | Call | Where |
@@ -145,7 +191,7 @@ Rows from `payment_reviews` stay until somebody closes them:
 | That payment failed | cancel the order as below, then `abandonBooking(env, orderId)` | same route |
 | Order cancelled by the customer | `refundBookingForCancellation(env, orderId)` | `settleCancellation` in `_shared/orders.js` |
 | ...and it left a balance | `chargeCancellationFee(env, orderId)` | same place, if the client wants it collected |
-| Order cancelled by ops | `settleIfCancelled(env, orderId)`, which does the booking and the fuel | `api/ops/orders/[id]/status.js`, after its update |
+| Order cancelled by ops | `settleIfCancelled(env, orderId)` | `api/ops/orders/[id]/status.js`, after its update |
 | Marked `no_access` | `settleFuelDifference(env, orderId)` | same place |
 | Delivery settled | `chargeFuelForOrder(env, orderId)`, and on `amount_changed` one `settleFuelDifference` | `api/ops/orders/[id]/delivery.js`, after its batch |
 | Ops retries a fuel charge | the same two calls | a new owner-only button and route |
@@ -164,11 +210,20 @@ Then insert, charge, and act on the result:
 - **`requires_action`**: keep the order and return `client_secret`. The webhook
   marks it paid. Nothing expires an abandoned approval yet, and it holds its slot.
 - **`outcome_unknown`**: keep the order. It reads `processing`.
-- **anything else**: free the slot, call `abandonBooking`, return 402 with `message`.
+- **a card code, `no_card`, or `authentication_required` without a
+  `client_secret`**: the charge was refused. Free the slot as below, call
+  `abandonBooking`, return 402 with `message`.
+- **`order_cancelled`**: already settled. Show the cancelled order.
+- **`order_changed`**: keep the order and answer 409. **Do not cancel it.**
+- **`amount_changed`, `already_refunded`**: cannot happen to a new order. Keep it,
+  answer 409, and leave it to a person. **Do not cancel it.**
+- **it throws**: the same as `outcome_unknown`.
 
-`abandonBooking` is **only for a booking whose charge never succeeded**. It has
-no fee and no terms, so on a paid booking it would be a way around the late
-fee. It refuses one (`already_paid`), and the update before it must too:
+`abandonBooking` is **only for a booking whose charge was tried and never
+succeeded**. It has no fee and no terms, so anywhere else it would be a way
+around the late fee. It refuses a paid booking (`already_paid`), and one with
+nothing to charge, never tried, or already cancelled on its terms
+(`not_abandonable`). The update before it must refuse a paid one too:
 
 ```sql
 UPDATE orders
@@ -179,8 +234,13 @@ UPDATE orders
                     WHERE p.order_id = orders.id AND p.kind = 'booking' AND p.status = 'succeeded')
 ```
 
-No row changed: it was paid after all. Do not call `abandonBooking`; respond as
-for `ok`.
+No row changed: something else got there first, so do not call `abandonBooking`.
+Read the order again and go by what it says:
+
+- `booking_payment_status` is `paid`: it was paid after all. Respond as for `ok`.
+- it is not `scheduled` any more, because ops confirmed or cancelled it: respond
+  with the order as it is. If it is live and unpaid it is listed as
+  `booking_unpaid`, and a person sorts it out.
 
 ### Cancel
 
@@ -200,6 +260,19 @@ on the row **afterwards**, not the status it was given.
 
 `refund_status`: `due`, `issued`, `failed` (listed for a person),
 `not_applicable` (nothing was due, or nothing had been charged).
+
+`settleIfCancelled(env, orderId)` does the booking and the fuel together, and is
+what ops cancel calls. It returns null if the order is not cancelled, and
+otherwise the usual result with two more fields:
+
+```
+{ ok, status, error, message, outcome_unknown, booking, fuel }
+```
+
+`booking` and `fuel` are what `refundBookingForCancellation` and
+`settleFuelDifference` returned; `fuel` is null if no fuel was ever charged. The
+rest is taken from the part that did not go well, one with no answer first. With
+payments off it is `{ ok: false, disabled: true, booking: null, fuel: null }`.
 
 A cancel can land while the card is being charged. Whichever finishes last
 sorts it out: the charge sees the cancelled order, or the webhook does, or the
@@ -256,13 +329,30 @@ or closed, and those calls deal with it.
    is paid, and takes its cycle dates from Stripe.
 3. On any refusal, mark the row `cancelled` and show `message`. A new join is a
    new row.
-4. On `outcome_unknown`, leave the row `paused` and stop. The job, or the
-   invoice event, makes it `active`. Until then no other membership can be
-   started for that customer.
+4. On `outcome_unknown`, or if it throws, leave the row `paused` and stop. The
+   job, or the invoice event, makes it `active`. Until then no other membership
+   can be started for that customer.
+5. **Cancel** and **resume** call their function first and write nothing of their
+   own, unless it says `no_subscription`. Only `ok` may be shown as done.
 
 A lost join is found again by the membership id on the subscription, so a stuck
-one does not stay stuck. If Stripe has none, it is closed once the request is
-23 hours old, or at once if the membership was cancelled.
+one does not stay stuck. If Stripe has none, the row is closed once the request
+is 23 hours old, or after two minutes if the member asked to cancel.
+
+`cancel_at_period_end` is **what Stripe last said, never a request and never
+proof**. It means this is the last cycle. What the member asked for is in
+`cancel_wanted` until Stripe confirms it. A membership is only finished when
+`stripe_ended_at` is set: a row that is `cancelled` without it is listed, looked
+up and ended by the job, and the member cannot start another until it is.
+
+An end date set in the Stripe dashboard is kept in `ends_on`, the last day
+covered. If it is months away the membership goes on renewing until then,
+`cancel_at_period_end` stays 0, and a screen that says "renews on" should say
+"ends on" instead once `ends_on` is not null.
+
+One request about a membership goes to Stripe at a time. One with no answer
+holds the others off for two minutes, because it may still arrive, and they get
+`not_done_yet`. A webhook in that time answers 500 and Stripe sends it again.
 
 A card whose bank insists on approving the first payment cannot be used to
 join. The alternative, `payment_behavior=default_incomplete`, leaves a
@@ -383,6 +473,21 @@ sooner, mark it `cancelled`.
 **4. Late fees** left owing before that day will be listed as `late_fee_unpaid`.
 Set `cancellation_owed_cents = 0` on any that will not be collected.
 
+## Open decisions
+
+**A late cancel of a booking that was never paid.** The card needed the bank's
+approval, which never came, or was declined and the booking stayed. The customer
+then cancels late, having been shown a $25 fee. Today the pending charge is
+called off, **no fee is taken**, and ops sees `late_fee_undecided`. Either:
+
+- **collect it**: the cancel sets `cancellation_owed_cents` to the fee when the
+  booking was never paid, and calls `chargeCancellationFee`. The card may well be
+  refused again, and the customer has to be told that it will be tried; or
+- **waive it**: the cancel screen says there is no fee when nothing was paid, and
+  `cancellation_fee_cents` is stored as 0.
+
+Until then nobody should chase one. It is not a debt.
+
 ## Test-mode checklist
 
 None of this has been run against Stripe. Use the cards on
@@ -402,6 +507,11 @@ https://docs.stripe.com/testing.
 - [ ] Correct the gallons down, then up, on a paid delivery.
 - [ ] Join with a card that needs authentication: told to use another card, and
       no subscription in Stripe.
+- [ ] Cancel with the network blocked: told it is not done, and the job does it.
+- [ ] Join with the response lost, press cancel, then run the job: Stripe says
+      the subscription is ending.
+- [ ] Set an end date two months off in the dashboard, then press cancel in the
+      app: which of the two does Stripe keep?
 - [ ] Give a subscription an end date in the dashboard, then resume in the app:
       does the date clear? If not, the app says to call.
 - [ ] Decline, replace the card, retry, with the webhook endpoint fast: one
@@ -427,6 +537,12 @@ https://docs.stripe.com/testing.
   does not: it can be tried again at once.
 - With no webhooks arriving, a refund made or bounced in the dashboard is not
   noticed until the next time that order's money is touched.
+- The tests' fake Stripe starts a PaymentIntent as `requires_payment_method`, and
+  before that it used `requires_confirmation`. Real Stripe may do either. The code
+  treats them alike, but it has not been seen against real Stripe.
+- `closeEndedMemberships` closes a row when its last cycle is over even while a
+  resume has no answer. If the resume had worked, the job ends that subscription
+  and lists the month that was paid for.
 - A lost join that never reached Stripe holds up another sign-up for that
   customer for up to 23 hours, unless its membership is cancelled first.
 - Stripe anchors cycles in UTC. Someone who joins in the evening Pacific time
