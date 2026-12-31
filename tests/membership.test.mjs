@@ -87,7 +87,7 @@ test('profile',async()=>{
 
 /* --- regressions from review, by letter --- */
 test('A: only a local machine with no Stripe key activates for free',async()=>{
-  for(const env of [{ENVIRONMENT:'production',DEV_CODE_VIA_ACCESS:'1',STRIPE_SECRET_KEY:'sk_live_x'},{DEV_CODE_VIA_ACCESS:'1'},{ENVIRONMENT:'development',STRIPE_SECRET_KEY:'sk_test_x'}]){
+  for(const env of [{ENVIRONMENT:'production',DEV_CODE_VIA_ACCESS:'1',STRIPE_SECRET_KEY:'sk_live_x'},{DEV_CODE_VIA_ACCESS:'1'},{ENVIRONMENT:'development',STRIPE_SECRET_KEY:'sk_test_51QxR7TpLm9ZkYw3VbN8cHd2Jf6GsA4eUo0iKtXyWqMnBvCzDrE'}]){
     const db=makeDb();user(db,'a',2,'91360');
     assert.equal((await join(db,'a',5999,env)).s,503,JSON.stringify(env));assert.deepEqual({...count(db)},{m:0,w:0});
   }

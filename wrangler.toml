@@ -28,6 +28,7 @@ bucket_name = "fitzy-photos"
 #
 #   STRIPE_SECRET_KEY        Stripe API key (test key locally)
 #   STRIPE_WEBHOOK_SECRET    Signing secret for the Stripe webhook endpoint
+#   STRIPE_PUBLISHABLE_KEY   Publishable key served to the card form (same mode as the secret key)
 #   TWILIO_ACCOUNT_SID       Twilio account SID
 #   TWILIO_AUTH_TOKEN        Twilio auth token
 #   TWILIO_FROM_NUMBER       The number service texts are sent from

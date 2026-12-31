@@ -17,6 +17,7 @@ import {
   json, serviceDate, centsToUsd, newId, getSettings, asInt,
 } from './lib.js';
 import { addDays, activeMembership } from './booking.js';
+import { stripeEnabled } from './stripe.js';
 
 /* ------------------------------------------------------------ requests -- */
 
@@ -320,7 +321,10 @@ export async function visitRules(db) {
  * Stripe key means payment is meant to be real, so nothing is given away.
  */
 export function billingMode(env) {
-  return env.ENVIRONMENT === 'development' && !env.STRIPE_SECRET_KEY
+  // A placeholder key (the `sk_test_xxx` in .dev.vars.example) is not a
+  // key: stripeEnabled is the one definition of "Stripe is on", so a fresh
+  // local checkout can still try the join flow.
+  return env.ENVIRONMENT === 'development' && !stripeEnabled(env)
     ? 'test'
     : 'unavailable';
 }
