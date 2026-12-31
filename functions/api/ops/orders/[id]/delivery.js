@@ -66,9 +66,13 @@ export async function onRequestPost({ request, env, params }) {
     );
   }
 
-  // The oldest rate in play decides what the order records as its source.
-  const sourceDate = Object.values(rateFor)
-    .map((r) => r.source_date)
+  // The oldest rate in play decides what the order records as its source —
+  // but only among the grades actually on this order. Taking it across
+  // every posted grade let an old diesel rate date an 87/91 order.
+  const gradesOnOrder = new Set(vehicles.map((v) => v.fuel_grade));
+  const sourceDate = Object.entries(rateFor)
+    .filter(([grade]) => gradesOnOrder.has(grade))
+    .map(([, r]) => r.source_date)
     .sort()[0];
 
   const entries = body.gallons;

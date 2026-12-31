@@ -70,7 +70,9 @@ export async function onRequestPost({ request, env, params }) {
     // claim a delivery happened at a time it was undone.
     const leaving = TIMESTAMP_COLUMN[order.status];
     if (leaving) sets.push(`${leaving} = NULL`);
-    sets.push(`cancelled_at = NULL`, `cancellation_reason = NULL`);
+    // The fee goes with the cancellation. Left behind, a later second
+    // cancellation would show the customer a fee from the first one.
+    sets.push(`cancelled_at = NULL`, `cancellation_reason = NULL`, `cancellation_fee_cents = 0`);
     if (undoingSettlement) {
       sets.push('fuel_total_cents = NULL', 'settlement_method = NULL',
                 'fuel_rate_source_date = NULL');
