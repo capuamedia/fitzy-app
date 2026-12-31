@@ -10,6 +10,9 @@
 
 import { json, fail, requireOwner } from '../../../../_shared/lib.js';
 import { nextActions, backActions } from '../[id].js';
+import {
+  fuelIsQuiet, fuelBusyMessage, BOOKING_UNTOUCHED, settleFuel,
+} from '../../../../_shared/order-payments.js';
 
 const TIMESTAMP_COLUMN = {
   confirmed: 'confirmed_at',
@@ -27,8 +30,13 @@ export async function onRequestPost({ request, env, params }) {
   const to = body.status;
   if (!to) return fail('Expected a status');
 
+  const quiet = fuelIsQuiet(env);
   const order = await env.DB
-    .prepare('SELECT id, status, fuel_total_cents FROM orders WHERE id = ?')
+    .prepare(
+      `SELECT id, status, fuel_total_cents, fuel_payment_status,
+              (${quiet}) AS quiet, (${BOOKING_UNTOUCHED}) AS untouched
+         FROM orders WHERE id = ?`
+    )
     .bind(params.id)
     .first();
   if (!order) return fail('Order not found', 404);
@@ -46,6 +54,22 @@ export async function onRequestPost({ request, env, params }) {
         : `It cannot be moved.`),
       409
     );
+  }
+
+  // What has to hold for this particular step, checked here for a clear
+  // message and again inside the UPDATE.
+  let guard = '';
+  if (goingBack && order.status === 'delivered') {
+    if (!order.quiet) return fail(fuelBusyMessage(order), 409);
+    guard = `AND ${quiet}`;
+  }
+  if (goingBack && order.status === 'cancelled') {
+    // Its payment has been refunded or called off, so bringing the order
+    // back would deliver it unpaid.
+    if (!order.untouched) {
+      return fail("This booking's payment was already refunded or called off, so it can't be brought back. Make a new booking.", 409);
+    }
+    guard = `AND ${BOOKING_UNTOUCHED}`;
   }
 
   // Undoing a settled delivery throws away a money figure, so it is never
@@ -99,12 +123,21 @@ export async function onRequestPost({ request, env, params }) {
   // cancellation fee still on it.
   binds.push(params.id, order.status);
   const res = await env.DB
-    .prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ? AND status = ?`)
+    .prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ? AND status = ? ${guard}`)
     .bind(...binds)
     .run();
   if (!res.meta?.changes) {
     return fail('This order just changed. Reload it and try again.', 409);
   }
+
+  // Cancelling from here moves no money yet: what settleIfCancelled returns
+  // is not settled. With payments on, a refund owed or a charge left open is
+  // on the ops list until somebody deals with it.
+
+  // Closing one that was paid for and then reopened: that fuel was never
+  // delivered. Reopening moves no money, because what is owed is not known
+  // until it is settled again or closed.
+  if (to === 'no_access') await settleFuel(env, params.id);
 
   return json({
     ok: true,

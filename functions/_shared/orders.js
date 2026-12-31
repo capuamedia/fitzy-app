@@ -13,6 +13,7 @@ import {
 } from './lib.js';
 import { SETTING_KEYS, cancellationTerms, chargeLines } from './booking.js';
 import { gradeLabel, LIVE_ORDER_STATUSES } from './profile.js';
+import { bookingUnpaid, chargeState, settleCancelledBooking } from './order-payments.js';
 import {
   STATUS_LABELS, readableDate, readableTime,
 } from '../api/account/orders.js';
@@ -26,7 +27,8 @@ export const orderSettings = (db) => getSettings(db, [...SETTING_KEYS, 'support_
 export function loadOrder(db, userId, orderId) {
   return db
     .prepare(
-      `SELECT o.*, z.name AS zone_name, z.per_visit_cents, z.monthly_price_cents
+      `SELECT o.*, z.name AS zone_name, z.per_visit_cents, z.monthly_price_cents,
+              (SELECT u.stripe_payment_method_id IS NOT NULL FROM users u WHERE u.id = o.user_id) AS has_card
          FROM orders o JOIN zones z ON z.id = o.zone_id
         WHERE o.id = ? AND o.user_id = ?`
     )
@@ -135,29 +137,37 @@ export function timeline(order, today) {
  * and no tip had nothing to pay. A refund of $0.00 would hide that there is
  * still a balance, so what is owed is its own figure.
  *
- * What is said about the refund is what refund_status says happened to it.
+ * What is said about the refund is what refund_status says happened to it,
+ * and `charge` (chargeState) says when there may be no payment to refund.
  */
 const REFUND_LABELS = { issued: 'Refunded', failed: 'Refund delayed' };
 
-function moneyView(order, { fee_cents: fee, refund_cents: refund, owed_cents: owed, refund_status: status }, lateFee = null) {
+function moneyView(order, { fee_cents: fee, refund_cents: refund, owed_cents: owed, refund_status: status }, { lateFee = null, charge = null } = {}) {
   // Whatever the fee does not explain is tip that was kept.
   const keptTip = order.booking_total_cents - fee - (refund - owed);
 
-  const lines = [
-    { label: 'Booking total', amount: centsToUsd(order.booking_total_cents) },
-    { label: 'Cancellation fee', amount: fee ? `−${centsToUsd(fee)}` : 'None' },
-  ];
-  if (keptTip > 0) lines.push({ label: 'Tip, not refundable', amount: `−${centsToUsd(keptTip)}` });
+  const lines = [{ label: 'Booking total', amount: centsToUsd(order.booking_total_cents) }];
+  if (charge !== 'outside') lines.push({ label: 'Cancellation fee', amount: fee ? `−${centsToUsd(fee)}` : 'None' });
+  if (keptTip > 0 && charge !== 'outside') lines.push({ label: 'Tip, not refundable', amount: `−${centsToUsd(keptTip)}` });
 
   let outcome = { label: 'Refund', amount: 'None' };
-  if (owed > 0 && lateFee?.captured) {
+  let note = null;
+  if (charge === 'never') outcome = { label: 'Nothing was charged', amount: 'None' };
+  else if (charge === 'outside') {
+    outcome = { label: 'Booking payment', amount: 'Not through the app' };
+    note = "This booking wasn't charged through the app. Call or text us about any refund.";
+  } else if (charge === 'checking') {
+    outcome = { label: 'Booking payment', amount: 'Being checked' };
+    note = `We're still checking your booking payment. ${
+      refund === order.booking_total_cents ? 'Any amount taken will be returned.'
+        : refund > 0 ? `If it went through, ${centsToUsd(refund)} of it will be returned.`
+          : 'If it went through, it goes toward the fee.'}`;
+  } else if (owed > 0 && lateFee?.captured) {
     const kept = lateFee.captured - lateFee.refunded;
     outcome = kept > 0
       ? { label: 'Late fee paid', amount: centsToUsd(kept) }
       : { label: 'Late fee refunded', amount: centsToUsd(lateFee.refunded) };
   } else if (owed > 0) outcome = { label: 'Balance due', amount: centsToUsd(owed) };
-  // Cancelled before anything was charged, so there is nothing to return.
-  else if (refund > 0 && status === 'not_applicable') outcome = { label: 'Nothing was charged', amount: 'None' };
   else if (refund > 0) {
     outcome = { label: REFUND_LABELS[status] ?? 'Refund due', amount: centsToUsd(refund) };
   }
@@ -172,6 +182,7 @@ function moneyView(order, { fee_cents: fee, refund_cents: refund, owed_cents: ow
     refund_status: status,
     lines,
     outcome,
+    ...(note ? { note } : {}),
   };
 }
 
@@ -185,6 +196,17 @@ function amountsFrom(order, { fee_cents: fee, tip_refunded: tipRefunded }) {
     refund_status: refund > 0 ? 'due' : 'not_applicable',
   };
 }
+
+/**
+ * The amounts for a booking with no payment on record: no fee, and if it
+ * turns out to have been charged after all, every cent goes back.
+ */
+const unpaidAmounts = (order) => ({
+  fee_cents: 0, refund_cents: order.booking_total_cents, owed_cents: 0, refund_status: 'not_applicable',
+});
+
+/** One the app never charged: no fee to take, and no refund to promise. */
+const outsideAmounts = { fee_cents: 0, refund_cents: 0, owed_cents: 0, refund_status: 'not_applicable' };
 
 /**
  * The window came and went and the order was never worked.
@@ -212,7 +234,7 @@ export function windowPassedMessage(settings) {
 }
 
 /** What cancelling costs right now, or null if it cannot be done here. */
-export function cancellationView(order, settings, now = new Date()) {
+export function cancellationView(order, settings, now = new Date(), { payments = false } = {}) {
   if (!CANCELLABLE_STATUSES.includes(order.status) || windowPassed(order, now)) return null;
   const terms = cancellationTerms(order, settings, now);
 
@@ -220,8 +242,17 @@ export function cancellationView(order, settings, now = new Date()) {
   // so neither does the time we print.
   const cutoffAt = Math.max(0, toMinutes(order.window_start) - terms.cutoff_minutes);
 
+  const charge = chargeState(order, { payments });
+  const amounts = charge === 'outside' ? outsideAmounts
+    : bookingUnpaid(order) ? unpaidAmounts(order) : amountsFrom(order, terms);
+  // Matches settleCancelledBooking: the fee goes on the card only when the
+  // booking was paid or had nothing to pay. Less than 50 cents is let go.
+  const onCard = payments && order.has_card && amounts.owed_cents >= 50
+    && (order.booking_total_cents === 0 || PAID.includes(order.booking_payment_status));
+
   return {
-    ...moneyView(order, amountsFrom(order, terms)),
+    ...moneyView(order, amounts, { charge }),
+    ...(onCard ? { owed_on_card: true } : {}),
     inside_cutoff: terms.inside_cutoff,
     // Named before it applies, so the free case can say what it turns into.
     late_fee: centsToUsd(asInt(settings.cancellation_fee_cents, 2500)),
@@ -237,9 +268,15 @@ export function cancellationView(order, settings, now = new Date()) {
  * Only rows with nothing stored are worked out from today's settings: those
  * cancelled before the columns existed, or by ops.
  */
-function cancelledView(order, settings, today, lateFee) {
+function cancelledView(order, settings, today, { payments, lateFee, bookingCard, fuelCard }) {
   if (order.status !== 'cancelled') return null;
   const fee = order.cancellation_fee_cents;
+  const at = stampLabel(order.cancelled_at, today);
+  const fuel = fuelBack(fuelCard);
+  const charge = lateFee?.captured ? null : chargeState(order, { payments, captured: bookingCard?.captured });
+  if (charge === 'never' || charge === 'outside') {
+    return { at, ...moneyView(order, charge === 'never' ? unpaidAmounts(order) : outsideAmounts, { charge }), ...fuel };
+  }
   const stored = order.cancellation_refund_cents !== null && order.cancellation_owed_cents !== null;
   const amounts = stored
     ? {
@@ -254,24 +291,32 @@ function cancelledView(order, settings, today, lateFee) {
       });
   // Whatever the amounts came from, what became of them is recorded.
   amounts.refund_status = order.refund_status ?? amounts.refund_status;
-  return { at: stampLabel(order.cancelled_at, today), ...moneyView(order, amounts, lateFee) };
+  return { at, ...moneyView(order, amounts, { lateFee, charge }), ...fuel };
+}
+
+/** Fuel the card had paid for on an order that then ended without it. */
+function fuelBack(card) {
+  if (!card?.captured) return {};
+  const lines = [{ label: 'Fuel charged earlier', amount: centsToUsd(card.captured) }];
+  if (card.refunded > 0) lines.push({ label: 'Fuel refunded', amount: centsToUsd(card.refunded) });
+  if (card.captured > card.refunded) {
+    lines.push({ label: 'Fuel refund due', amount: centsToUsd(card.captured - card.refunded) });
+  }
+  return { fuel: lines };
 }
 
 /**
- * PAYMENTS SEAM — the one place a cancellation refund will be issued.
+ * Move the money for an order its customer has just cancelled: return
+ * `cancellation_refund_cents`, and collect a late fee the booking did not
+ * cover. Does nothing until payments are on.
  *
- * Payments are not wired, so this moves no money and calls nothing: it hands
- * back the status the order already has. When Stripe is connected:
- *   - refund `money.refund_cents` against order.stripe_booking_pi
- *   - collect `money.owed_cents` from the card on file, when it is not zero
- *   - return { refund_status: 'issued' } or { refund_status: 'failed' }
- * The caller stores what this returns. Use the order id as the idempotency
- * key. It runs after the cancellation is committed, so a failure here has to
- * be retried, not used to un-cancel.
+ * Call it after the cancellation is committed. It can throw or get no answer
+ * from Stripe, and neither un-cancels anything: the amounts are on the order,
+ * and what is unfinished is found and finished from there. `refund_status`
+ * is written along the way, so read the order again afterwards and show what
+ * it says. Safe to call again.
  */
-export async function settleCancellation(env, order, money) {
-  return { refund_status: money.refund_status };
-}
+export const settleCancellation = (env, orderId) => settleCancelledBooking(env, orderId);
 
 /* ----------------------------------------------------------- membership -- */
 
@@ -389,20 +434,52 @@ function settlementNote(order, card) {
 
 function bookingTitle(order) {
   if ([...PAID, 'refunded'].includes(order.booking_payment_status)) return 'Charged at booking';
-  if (NOT_PAID.includes(order.booking_payment_status)) return 'Booking payment did not go through';
+  if (order.booking_payment_status === 'requires_action') return 'Booking payment not confirmed';
+  if (order.booking_payment_status === 'failed') return 'Booking payment did not go through';
   return 'Booking charges';
 }
 
-export async function orderView(db, order, settings, now = new Date()) {
+/**
+ * What the customer has to know about a booking payment that is not settled.
+ * Null when it is, or when there is nothing to pay.
+ */
+function bookingPaymentNote(order, payments) {
+  if (!LIVE_ORDER_STATUSES.includes(order.status)) return null;
+  const phone = 'call or text us';
+  switch (order.booking_payment_status) {
+    case 'requires_action':
+      // The bank may have been told yes a moment ago.
+      return { state: 'needs_approval', title: "Your payment isn't confirmed yet",
+        text: `Your time is held. If you approved the payment with your bank, we're still checking it. If you didn't, please ${phone}.` };
+    case 'failed':
+      return { state: 'failed', title: "Your booking payment didn't go through",
+        text: `Your time is held, but the booking isn't paid. Please check your card, then ${phone}.` };
+    case 'not_charged':
+      // Payments are on and nothing is recorded, so we lost track part way.
+      if (!payments || order.booking_total_cents < 50) return null;
+      // falls through
+    case 'processing':
+      return { state: 'confirming', title: "We're confirming your payment",
+        text: "You're booked. We haven't heard back about the payment yet, so there's no need to pay again." };
+    default: return null;
+  }
+}
+
+export async function orderView(db, order, settings, now = new Date(), { payments = false } = {}) {
   const today = serviceDate(now);
   const settled = order.status === 'delivered' && order.fuel_total_cents !== null;
 
   // Looked up only once there is something to find: a charge was tried, or a
   // late fee was left owing.
-  const fuelCard = settled && !['not_charged', 'settled_outside'].includes(order.fuel_payment_status)
+  const ended = ['cancelled', 'no_access'].includes(order.status);
+  const fuelCard = (settled || ended) && !['not_charged', 'settled_outside'].includes(order.fuel_payment_status)
     ? await cardMoney(db, order.id, 'fuel') : null;
   const lateFee = order.status === 'cancelled' && order.cancellation_owed_cents > 0
     ? await cardMoney(db, order.id, 'cancellation_fee') : null;
+
+  const bookingCard = order.status === 'cancelled' && order.booking_payment_status === 'processing'
+    ? await cardMoney(db, order.id, 'booking') : null;
+  const returned = ended && fuelCard?.captured > 0 ? fuelBack(fuelCard).fuel : null;
 
   const { results: lines } = await db
     .prepare('SELECT * FROM order_vehicles WHERE order_id = ? ORDER BY id')
@@ -490,6 +567,7 @@ export async function orderView(db, order, settings, now = new Date()) {
   }, {});
 
   const live = LIVE_ORDER_STATUSES.includes(order.status);
+  const payment = bookingPaymentNote(order, payments);
   const fuel = settled
     ? {
         state: 'settled',
@@ -506,7 +584,9 @@ export async function orderView(db, order, settings, now = new Date()) {
         }
       : order.status === 'delivered'
         ? { state: 'awaiting', amount: 'Not final yet', note: 'Your gallons and fuel total will show here once they are recorded.' }
-        : { state: 'none', amount: 'None', note: 'No fuel was delivered.' };
+        : returned
+          ? { state: 'none', amount: 'None', note: `${returned.map((l) => `${l.label}: ${l.amount}`).join('. ')}.` }
+          : { state: 'none', amount: 'None', note: 'No fuel was delivered.' };
 
   return {
     id: order.id,
@@ -518,7 +598,8 @@ export async function orderView(db, order, settings, now = new Date()) {
     date_label: dateLabel(order.delivery_date, today),
     window: `${readableTime(order.window_start)} – ${readableTime(order.window_end)}`,
     delivered_at: order.status === 'delivered' ? stampLabel(order.delivered_at, today) : null,
-    timeline: timeline(order, today),
+    // Fuel was charged on this one once, so the usual note is not for us to say.
+    timeline: timeline(order, today).map((s) => (returned && s.key === 'cancelled' ? { ...s, note: null } : s)),
     address: addressView(order),
     zone_name: order.zone_name,
     is_member_visit: Boolean(order.membership_id),
@@ -530,13 +611,14 @@ export async function orderView(db, order, settings, now = new Date()) {
         title: bookingTitle(order),
         lines: booked.now,
         total: booked.now_total,
+        ...(payment ? { payment } : {}),
       },
       fuel,
       grand_total: settled ? centsToUsd(order.booking_total_cents + order.fuel_total_cents) : null,
     },
-    cancellation: cancellationView(order, settings, now),
+    cancellation: cancellationView(order, settings, now, { payments }),
     window_passed: windowPassed(order, now) ? windowPassedMessage(settings) : null,
-    cancelled: cancelledView(order, settings, today, lateFee),
+    cancelled: cancelledView(order, settings, today, { payments, lateFee, bookingCard, fuelCard }),
     membership_pitch: await membershipPitch(db, order),
     support_phone: settings.support_phone ?? null,
   };

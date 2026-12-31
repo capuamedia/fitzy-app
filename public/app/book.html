@@ -33,12 +33,15 @@
     <p class="page-sub" id="sub"></p>
     <div id="step" style="margin-top:14px"></div>
     <p class="btn-reason" id="error" hidden></p>
+    <!-- A payment that needs something from the customer. Its own box, so it
+         is not mistaken for a small form error. -->
+    <div class="warn" id="pay" role="alert" tabindex="-1" hidden style="margin-top:14px"></div>
   </main>
 
   <!-- The running total stays pinned. People change their mind about a
        third car or a tip, and the number they are watching while they do
        it should not be a scroll away. -->
-  <footer class="dock">
+  <footer class="dock" id="dock">
     <div class="dock__row">
       <div class="dock__left">
         <div class="dock__label" id="dock-label">Charged today</div>
@@ -593,10 +596,142 @@ function stepReview(host) {
   host.append(remind);
 }
 
+/* --- payment -----------------------------------------------------------------
+   Only reached when card payments are on. Until then the server never sends
+   any of the answers that lead here. */
+
+const STRIPE_JS = 'https://js.stripe.com/endive/stripe.js';
+let pay = { enabled: false };   // /api/payments/config, once it arrives
+let attempt = null;             // { text, key } for the Confirm being tried
+
+/* One key per booking being made. Pressing Confirm again after an answer was
+   lost sends the same key, and the server gives back the same booking. A
+   change to anything in it is a different booking and gets a new one. */
+function keyFor(text) {
+  if (attempt?.text !== text) attempt = { text, key: newKey() };
+  return attempt.key;
+}
+
+/* Not crypto.randomUUID(): it is missing on plain HTTP and on older phones. */
+function newKey() {
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/* Whether payments are on, asked once and again only if that got no answer.
+   Booking does not depend on it, so it is never waited on for long. */
+let payAsked = null;
+function askPay() {
+  payAsked ??= fetch('/api/payments/config')
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null)
+    .then((c) => { if (c) pay = c; else payAsked = null; });
+  return Promise.race([payAsked, new Promise((r) => { setTimeout(r, 4000); })]);
+}
+
+function payBox(title, text, ...actions) {
+  const box = $('pay');
+  if (!title) { box.hidden = true; return; }
+  box.replaceChildren(el('span', 'warn__title', title), document.createTextNode(text));
+  for (const a of actions) { a.style.marginTop = '12px'; box.append(a); }
+  box.hidden = false;
+  box.focus({ preventScroll: true });
+  box.scrollIntoView({ block: 'center' });
+}
+
+/* The card screen is another page, so what was picked has to outlive this
+   one. Kept in this tab only, and used up when it is read back. */
+const DRAFT = 'fitzy.booking-draft';
+const DRAFT_FIELDS = ['location_id', 'vehicle_ids', 'delivery_date', 'window_start', 'window_end', 'tip_cents', 'notes'];
+const DRAFT_MINUTES = 60;
+
+function cardButton(text) {
+  const b = el('button', 'btn btn--primary', text);
+  b.type = 'button';
+  b.addEventListener('click', () => {
+    const draft = { at: Date.now() };
+    for (const f of DRAFT_FIELDS) draft[f] = state[f];
+    try { sessionStorage.setItem(DRAFT, JSON.stringify(draft)); } catch { /* they pick again */ }
+    location.href = '/app/payment.html';
+  });
+  return b;
+}
+
+/* True if a saved booking was put back. Only things still on offer to this
+   customer are; the server checks the rest again at Confirm. */
+function restoreDraft() {
+  let d = null;
+  try {
+    d = JSON.parse(sessionStorage.getItem(DRAFT));
+    sessionStorage.removeItem(DRAFT);
+  } catch { return false; }
+  if (!d || Date.now() - d.at > DRAFT_MINUTES * 60000) return false;
+  const ok = state.locations.some((l) => l.id === d.location_id && l.serviceable)
+    && d.vehicle_ids.length && d.vehicle_ids.every((id) => state.vehicles.some((v) => v.id === id))
+    && state.days.some((x) => x.date === d.delivery_date && x.available)
+    && d.window_start;
+  if (!ok) return false;
+  for (const f of DRAFT_FIELDS) state[f] = d[f];
+  state.step = STEPS.indexOf('review');
+  return true;
+}
+
+function loadStripe() {
+  if (window.Stripe) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = STRIPE_JS;
+    s.onload = resolve;
+    s.onerror = () => { s.remove(); reject(new Error('stripe.js')); };
+    document.head.append(s);
+  });
+}
+
+const seeOrder = (id) => location.replace(`/app/order.html?id=${encodeURIComponent(id)}&new=1`);
+
+/* The booking exists and is not paid. The steps go away, so nobody edits
+   them and books a second time. */
+function holdScreen(orderId) {
+  $('bars').parentElement.hidden = true;
+  $('dock').hidden = true;
+  $('step').replaceChildren();
+  $('sub').hidden = true;
+  $('title').textContent = 'One more step';
+  state.step = 0;              // Back goes home, not into the form
+  const again = el('button', 'btn btn--primary', 'Try the approval again');
+  again.type = 'button';
+  again.addEventListener('click', () => { again.disabled = true; confirmBooking(); });
+  const see = el('button', 'btn btn--secondary', 'See this booking');
+  see.type = 'button';
+  see.addEventListener('click', () => seeOrder(orderId));
+  payBox("We couldn't confirm the approval",
+    "Your time is held. If you approved the payment, trying again will find it. You won't be charged twice.", again, see);
+}
+
+/* The bank's own screen, drawn by Stripe over this page. */
+async function approve(data) {
+  $('next').textContent = 'Waiting for your bank…';
+  try {
+    await loadStripe();
+    const stripe = window.Stripe(pay.publishable_key);
+    const { error } = await stripe.handleNextAction({ clientSecret: data.payment.client_secret });
+    if (error) return holdScreen(data.order_id);
+  } catch {
+    return holdScreen(data.order_id);
+  }
+  // Ask again under the same key. The server looks at the payment and
+  // records it, so the next screen does not have to wait for the webhook.
+  try { await postBooking(); } catch { /* the webhook tells it instead */ }
+  seeOrder(data.order_id);
+}
+
 /* --- navigation -------------------------------------------------------------- */
 
 $('next').addEventListener('click', async () => {
   err(null);
+  payBox(null);
   if (!canContinue()) return;
 
   if (STEPS[state.step] === 'review') return confirmBooking();
@@ -610,33 +745,57 @@ $('next').addEventListener('click', async () => {
 $('back').addEventListener('click', (e) => {
   if (state.step === 0) return;        // let the link go home
   e.preventDefault();
+  payBox(null);
   state.step -= 1;
   window.scrollTo({ top: 0 });
   render();
 });
 
+async function postBooking() {
+  await askPay();
+  const body = {
+    location_id: state.location_id,
+    vehicle_ids: state.vehicle_ids,
+    delivery_date: state.delivery_date,
+    window_start: state.window_start,
+    tip_cents: state.tip_cents ?? 0,
+    notes: state.notes,
+    // The server recomputes regardless; sending this makes it refuse
+    // rather than silently charge a different number if the price
+    // moved while this screen was open.
+    expect_total_cents: state.quote.price.booking_total_cents,
+  };
+  return fetch('/api/booking', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    // The key means something only when there is a card to charge.
+    body: JSON.stringify(pay.enabled ? { ...body, booking_key: keyFor(JSON.stringify(body)) } : body),
+  });
+}
+
 async function confirmBooking() {
   const btn = $('next');
   btn.disabled = true;
   btn.textContent = 'Booking…';
+  payBox(null);
   try {
-    const res = await fetch('/api/booking', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        location_id: state.location_id,
-        vehicle_ids: state.vehicle_ids,
-        delivery_date: state.delivery_date,
-        window_start: state.window_start,
-        tip_cents: state.tip_cents ?? 0,
-        notes: state.notes,
-        // The server recomputes regardless; sending this makes it refuse
-        // rather than silently charge a different number if the price
-        // moved while this screen was open.
-        expect_total_cents: state.quote.price.booking_total_cents,
-      }),
-    });
+    const res = await postBooking();
     const data = await res.json();
+    // Answered, so another press is a new try. Not after a server error,
+    // which may have come once the booking was already written.
+    if (res.status >= 400 && res.status < 500) attempt = null;
+
+    if (res.status === 402) {
+      if ($('dock').hidden) {      // declined on the way back from the bank
+        $('dock').hidden = $('bars').parentElement.hidden = false;
+        state.step = STEPS.indexOf('review');
+        render();
+      }
+      if (data.needs_card) payBox('Add a card to finish', data.payment_declined ? data.error
+        : 'Nothing is booked yet. Add a card, then come back to Book: what you picked is saved.', cardButton('Add a card'));
+      else payBox("Your card didn't go through", data.error, cardButton('Use a different card'));
+      return;
+    }
 
     if (res.status === 409 && data.charges) {
       await requote();
@@ -655,11 +814,19 @@ async function confirmBooking() {
     }
     if (!res.ok) { err(data.error || 'Could not place that booking.'); return; }
 
+    if (data.payment?.state === 'needs_approval') {
+      if (data.payment.client_secret && pay.publishable_key) await approve(data);
+      else holdScreen(data.order_id);
+      return;
+    }
+
     // replace, not href: Back from the confirmation must not land on a
     // restored copy of this page with a live Confirm button.
-    location.replace(`/app/order.html?id=${data.order_id}&new=1`);
+    seeOrder(data.order_id);
   } catch {
-    err('Network problem — the booking was not placed.');
+    err(pay.enabled
+      ? "Network problem — we can't tell if that went through. Press Confirm again; you won't be booked or charged twice."
+      : 'Network problem — the booking was not placed.');
   } finally {
     btn.disabled = false;
     paintNext();
@@ -674,6 +841,9 @@ const [meRes, locRes, vehRes, availRes] = await Promise.all([
   fetch('/api/account/vehicles'),
   fetch('/api/booking/availability'),
 ]);
+
+// Not waited for: booking works without it, and only a card needs it.
+askPay();
 
 if (!meRes.ok) location.replace('/app/');
 else {
@@ -694,6 +864,7 @@ else {
     const defVeh = state.vehicles.find((v) => v.is_default) ?? state.vehicles[0];
     if (defVeh) state.vehicle_ids = [defVeh.id];
 
+    restoreDraft();
     render();
     requote();
   }

@@ -389,7 +389,7 @@ test('2: the receipt says paid only when it is', async () => {
   };
   for (const s of ['failed', 'requires_action']) {
     const [title, note] = await says(s, s);
-    assert.equal(title, 'Booking payment did not go through');
+    assert.equal(title, s === 'failed' ? 'Booking payment did not go through' : 'Booking payment not confirmed');
     assert.match(note, /did not go through/);
   }
   for (const s of ['not_charged', 'processing']) assert.deepEqual(await says(s, s), ['Booking charges', 'Fuel: card. Charge pending.']);
@@ -1514,7 +1514,8 @@ test('a booking from before payments that was let go stays let go', async () => 
   assert.deepEqual([pay(env), f.held('o1'), await stuck(env)], [['not_required', 'paid'], 6000, []]);
   const b = setup(); fakeStripe(); x(b, "UPDATE orders SET booking_payment_status='not_required'"); cancelOrder(b, 2999);
   assert.equal((await P.refundBookingForCancellation(b, 'o1')).status, 'nothing_charged');
-  assert.equal((await receipt(b)).cancelled.outcome.label, 'Nothing was charged');
+  const view = await orderView(b.DB, await loadOrder(b.DB, 'u1', 'o1'), await orderSettings(b.DB), new Date(), { payments: true });
+  assert.match(view.cancelled.note, /wasn't charged through the app/);
 });
 
 test('a declined charge cannot come back once the fuel is paid in cash', async () => {

@@ -20,6 +20,9 @@
  */
 
 import { json, fail, requireOwner, fuelLineCents, centsToUsd, effectiveRates } from '../../../../_shared/lib.js';
+import {
+  fuelIsQuiet, startFuelAfresh, fuelBusyMessage, settleFuel, orderMoney,
+} from '../../../../_shared/order-payments.js';
 
 // A fill above this multiple of the tank's capacity is treated as suspect.
 // Not blocked outright — a tank size can be wrong, or missing entirely.
@@ -32,12 +35,19 @@ export async function onRequestPost({ request, env, params }) {
   let body;
   try { body = await request.json(); } catch { return fail('Expected a JSON body'); }
 
+  // Changing the gallons while their charge is still being answered would
+  // leave the total and the payment disagreeing.
+  const quiet = fuelIsQuiet(env);
   const order = await env.DB
-    .prepare('SELECT id, status, booking_total_cents, delivery_date FROM orders WHERE id = ?')
+    .prepare(
+      `SELECT id, status, booking_total_cents, delivery_date, fuel_payment_status, (${quiet}) AS quiet
+         FROM orders WHERE id = ?`
+    )
     .bind(params.id)
     .first();
   if (!order) return fail('Order not found', 404);
   if (order.status === 'cancelled') return fail('This order was cancelled', 409);
+  if (!order.quiet) return fail(fuelBusyMessage(order), 409);
 
   const { results: vehicles } = await env.DB
     .prepare(
@@ -132,7 +142,7 @@ export async function onRequestPost({ request, env, params }) {
           `UPDATE order_vehicles
               SET gallons = ?, billed_price_mills = ?, line_total_cents = ?
             WHERE id = ?
-              AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = ?)`
+              AND EXISTS (SELECT 1 FROM orders WHERE id = ? AND status = ? AND ${quiet})`
         )
         .bind(gallons, billedMills, cents, v.id, params.id, order.status)
     );
@@ -163,10 +173,10 @@ export async function onRequestPost({ request, env, params }) {
         `UPDATE orders
             SET fuel_total_cents = ?,
                 fuel_rate_source_date = ?,
-                settlement_method = ?,
+                settlement_method = ?, ${startFuelAfresh(env)}
                 status = CASE WHEN status = 'delivered' THEN status ELSE 'delivered' END,
                 delivered_at = COALESCE(delivered_at, datetime('now'))
-          WHERE id = ? AND status = ?`
+          WHERE id = ? AND status = ? AND ${quiet}`
       )
       .bind(fuelTotal, sourceDate, settlement, params.id, order.status)
   );
@@ -180,6 +190,10 @@ export async function onRequestPost({ request, env, params }) {
     return fail('This order just changed. Reload it and try again.', 409);
   }
 
+  // The delivery is on record whatever the card says. A declined charge is
+  // reported beside it and does not undo it.
+  const charge = await settleFuel(env, params.id);
+
   return json({
     ok: true,
     lines,
@@ -192,5 +206,9 @@ export async function onRequestPost({ request, env, params }) {
     // Deliberately no combined total. The two charges are separate events
     // on the customer's statement and are never shown summed.
     settled_unusual: suspect.length > 0,
+    ...(charge ? {
+      fuel_charge: { ok: charge.ok, error: charge.error, message: charge.message ?? null },
+      fuel_payment: (await orderMoney(env, params.id).catch(() => null))?.fuel ?? null,
+    } : {}),
   });
 }

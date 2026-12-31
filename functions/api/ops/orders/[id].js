@@ -8,6 +8,7 @@
  */
 
 import { json, fail, requireOwner, centsToUsd, millsToUsd, effectiveRates, staleness } from '../../../_shared/lib.js';
+import { orderMoney } from '../../../_shared/order-payments.js';
 
 export async function onRequestGet({ request, env, params }) {
   const who = await requireOwner(request, env.DB);
@@ -77,7 +78,11 @@ export async function onRequestGet({ request, env, params }) {
     };
   }
 
+  // Absent until payments are on.
+  const money = await orderMoney(env, order.id);
+
   return json({
+    ...(money ? { booking_payment: money.booking, fuel_payment: money.fuel, payment_alerts: money.alerts } : {}),
     order: {
       ...order,
       due_at_booking: centsToUsd(order.booking_total_cents),

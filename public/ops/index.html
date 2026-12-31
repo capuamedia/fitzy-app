@@ -38,6 +38,7 @@
 
   <main class="ops-main">
     <div id="alerts"></div>
+    <div id="money"></div>
     <div class="ops-strip" id="strip"></div>
     <div id="confirm-ahead"></div>
     <div class="ops-counts" id="counts"></div>
@@ -212,7 +213,43 @@ function renderConfirmAhead() {
   host.append(c);
 }
 
+/* Money that needs a person. Nothing is drawn until card payments are on:
+   the server says so, and before then every order would be listed. */
+async function loadMoney() {
+  const host = $('money');
+  let data;
+  try {
+    const res = await fetch('/api/ops/payments-attention');
+    if (!res.ok) throw new Error();
+    data = await res.json();
+  } catch {
+    // Keep what was there. An empty space would read as nothing owed.
+    return;
+  }
+  host.replaceChildren();
+  if (!data.enabled || !data.items.length) return;
+
+  const c = el('div', 'card');
+  c.append(el('div', 'label', `Payments to sort out · ${data.items.length}`));
+  for (const i of data.items) {
+    const row = el(i.order_id ? 'a' : 'div', 'card__row');
+    if (i.order_id) row.href = `/ops/order.html?id=${encodeURIComponent(i.order_id)}`;
+    row.style.cssText = 'display:flex;align-items:flex-start;gap:10px;text-decoration:none;color:inherit';
+    const main = el('div');
+    main.style.flex = '1';
+    main.append(el('div', null, i.title));
+    const who = [i.customer, i.invoice_number, i.delivery_date].filter(Boolean).join(' · ');
+    if (who) main.append(el('div', 'ops-field__hint', who));
+    main.append(el('div', 'ops-field__hint', i.action));
+    row.append(main);
+    if (i.amount) row.append(el('span', 'chip chip--cancelled num', i.amount));
+    c.append(row);
+  }
+  host.append(c);
+}
+
 async function load() {
+  loadMoney();
   const date = selected;
   const sres = await fetch('/api/ops/schedule?days=14');
   if (sres.ok) schedule = await sres.json();
@@ -318,6 +355,7 @@ load();
 setInterval(() => { if (!selected) load(); }, 60000);
 
 document.getElementById('signout')?.addEventListener('click', async () => {
+  try { sessionStorage.removeItem('fitzy.booking-draft'); } catch { /* storage is off */ }
   await fetch('/api/auth/logout', { method: 'POST' });
   location.href = '/ops/login.html';
 });
