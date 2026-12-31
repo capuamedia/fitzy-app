@@ -13,9 +13,10 @@ export function fakeStripe() {
     products: new Set(), keys: new Map(), defaults: new Map(),
     behaviour: {},      // pm id -> 'decline' | 'approve'; anything else works
     refundFails: null,  // an HTTP status to answer the next refund with
-    /** 'before': never arrives. 'after': done, but we never hear. 'hook': fn run mid-request. */
+    /** One per request. 'before': never arrives. 'after': done, but we never hear. fn: run mid-request. */
     next: [],
     counts: { cus: 100 },
+    watch: null,        // told about every charge and refund the app makes, at the moment it lands
   };
   const id = (p) => `${p}_${s.counts[p] = (s.counts[p] ?? 0) + 1}`;
   const now = () => Math.floor(Date.now() / 1000);
@@ -25,18 +26,19 @@ export function fakeStripe() {
     pi.payment_method = form.payment_method ?? pi.payment_method;
     const how = s.behaviour[pi.payment_method];
     if (how === 'decline') {
-      pi.status = 'requires_payment_method';
+      pi.status = 'requires_payment_method'; pi.last_payment_error = { code: 'card_declined' };
       return err(402, { type: 'card_error', code: 'card_declined', message: 'Your card was declined.', payment_intent: { ...pi } });
     }
     if (how === 'approve') {
       if (form.off_session) {
-        pi.status = 'requires_payment_method';
+        pi.status = 'requires_payment_method'; pi.last_payment_error = { code: 'authentication_required' };
         return err(402, { type: 'card_error', code: 'authentication_required', message: 'Approve it.', payment_intent: { ...pi } });
       }
       pi.status = 'requires_action';
       return [200, { ...pi }];
     }
     pi.status = 'succeeded'; pi.amount_received = pi.amount;
+    s.watch?.('charge', pi);
     return [200, { ...pi }];
   }
 
@@ -45,11 +47,9 @@ export function fakeStripe() {
     const unexpected = (pi) => err(400, { type: 'invalid_request_error', code: 'payment_intent_unexpected_state', message: pi.status });
 
     if (root === 'payment_intents') {
-      if (method === 'GET' && !key) {
-        const data = [...s.intents.values()].filter((p) => p.customer === query.customer && p.created >= Number(query['created[gte]']));
-        return [200, { data: data.reverse(), has_more: false }];
-      }
       if (!key) {
+        assert.equal(method, 'POST');
+        assert.ok(!form.confirm, 'made first, charged once its id is written down');
         assert.equal(form['allowed_payment_method_types[0]'], 'card');
         const pi = {
           id: id('pi'), status: 'requires_confirmation', amount: Number(form.amount), amount_received: 0,
@@ -57,7 +57,7 @@ export function fakeStripe() {
           metadata: { order_id: form['metadata[order_id]'], kind: form['metadata[kind]'] },
         };
         s.intents.set(pi.id, pi);
-        return run(pi, form);
+        return [200, { ...pi }];
       }
       const pi = s.intents.get(key);
       if (!pi) return err(404, { code: 'resource_missing' });
@@ -69,6 +69,8 @@ export function fakeStripe() {
       }
       if (verb === 'confirm') {
         if (!['requires_payment_method', 'requires_confirmation'].includes(pi.status)) return unexpected(pi);
+        assert.notEqual(Boolean(form.off_session), Boolean(form.use_stripe_sdk));
+        assert.equal(form.use_stripe_sdk === 'true', pi.metadata.kind === 'booking');
         return run(pi, form);
       }
       assert.fail('PaymentIntents are never edited');
@@ -81,6 +83,7 @@ export function fakeStripe() {
       if (Number(form.amount) > left) return err(400, { code: 'charge_already_refunded' });
       const re = { id: id('re'), status: 'succeeded', amount: Number(form.amount), payment_intent: pi.id, metadata: { order_id: form['metadata[order_id]'], payment_id: form['metadata[payment_id]'] } };
       s.refunds.push(re);
+      s.watch?.('refund', pi);
       return [200, { ...re }];
     }
     if (root === 'products') {
@@ -89,6 +92,10 @@ export function fakeStripe() {
       return [200, { id: form.id }];
     }
     if (root === 'subscriptions') {
+      if (!key && method === 'GET') {
+        assert.equal(query.status, 'all');
+        return [200, { data: [...s.subs.values()].filter((x) => x.customer === query.customer).map((x) => structuredClone(x)), has_more: false }];
+      }
       if (!key) {
         const how = s.behaviour[s.defaults.get(form.customer)];
         if (how) return err(402, how === 'decline'
@@ -132,6 +139,12 @@ export function fakeStripe() {
   s.held = (orderId) => [...s.intents.values()].filter((p) => p.metadata.order_id === orderId)
     .reduce((n, p) => n + p.amount_received - s.refunded(p.id), 0);
   s.card = (pm, customer = 'cus_1', last4 = '4242') => s.cards.set(pm, { id: pm, type: 'card', customer, card: { brand: 'visa', last4 } });
+  /** Somebody refunds a charge in the Stripe dashboard. */
+  s.byHand = (pi, amount) => {
+    const re = { id: id('re'), status: 'succeeded', amount, payment_intent: pi, metadata: {} };
+    s.refunds.push(re);
+    return re;
+  };
   s.lines = () => s.calls.map((c) => `${c.method} ${c.path}`);
 
   globalThis.fetch = async (url, init) => {
@@ -145,6 +158,13 @@ export function fakeStripe() {
     if (init.method === 'POST') assert.ok(call.key, 'every write carries a key');
     const trick = s.next.shift();
     if (trick === 'before') throw new Error('socket');
+    // Turned away before anything was looked at, so nothing is stored.
+    if ([401, 403, 429].includes(trick)) {
+      return new Response('{"error":{"type":"invalid_request_error"}}', { status: trick });
+    }
+    // Stored under the key, like any other answer. 500: nothing was done.
+    // '500 done': it was done all the same.
+    const broke = [500, { error: { type: 'api_error' } }];
 
     const body = JSON.stringify([call.path, call.form]);
     let answer;
@@ -153,12 +173,12 @@ export function fakeStripe() {
       answer = stored.body === body ? stored.answer
         : [400, { error: { type: 'idempotency_error', message: 'different parameters' } }];
     } else {
-      answer = handle(init.method, call.path, call.form, Object.fromEntries(u.searchParams));
+      answer = trick === 500 ? broke : handle(init.method, call.path, call.form, Object.fromEntries(u.searchParams));
+      if (trick === '500 done') answer = broke;
       if (init.method === 'POST') s.keys.set(call.key, { body, answer });
     }
     if (typeof trick === 'function') await trick(call);
     if (trick === 'after') throw new Error('socket');
-    if (trick === 500) return new Response('{"error":{"type":"api_error"}}', { status: 500 });
     return new Response(JSON.stringify(answer[1]), { status: answer[0] });
   };
   return s;

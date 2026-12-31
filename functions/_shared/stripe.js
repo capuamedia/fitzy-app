@@ -131,10 +131,12 @@ export async function stripeRequest(env, method, path, params = null, idempotenc
   }
 
   const error = data?.error ?? {};
-  // 5xx: Stripe says to treat the outcome as indeterminate. 409: the same
-  // key is still executing. 429: not executed, and the same key is still
-  // the right thing to retry with.
-  const unknown = http >= 500 || http === 409 || http === 429;
+  // An error about the request and not about the thing asked for says nothing
+  // about whether an earlier try went through: a refused key (401, 403), a
+  // key already in use or mismatched (409, idempotency_error), too many
+  // requests (429), or a fault at Stripe (5xx, documented as indeterminate).
+  const unknown = http >= 500 || [401, 403, 409, 429].includes(http)
+    || error.type === 'idempotency_error';
   // Type and code only. Messages and bodies can carry customer details.
   console.warn(`[stripe] ${method} ${path.split('/')[1]} ${http} ${error.type ?? ''} ${error.code ?? ''}`);
   return { ok: false, http, data, error, unknown };
@@ -290,65 +292,55 @@ const invalidAmount = () => ({
 });
 const isAmount = (n) => Number.isInteger(n) && n > 0;
 
-// Only the booking is charged with the customer looking at the screen, so
-// only then can their bank ask them something.
-const presence = (offSession) => (offSession ? { off_session: true } : { use_stripe_sdk: true });
-
-/** Charge a saved card with a new PaymentIntent. */
-export async function createCharge(env, {
-  kind, customerId, paymentMethodId, amountCents, orderId, idempotencyKey,
-  offSession = true, description = null,
+/**
+ * Make a PaymentIntent without charging it.
+ *
+ * Charging is a second request, sent once the id is in our ledger. If this
+ * one is lost no money can have moved, and if that one is lost we know
+ * exactly which payment to ask about.
+ */
+export async function createIntent(env, {
+  kind, customerId, amountCents, orderId, idempotencyKey, description = null,
 }) {
   if (!stripeEnabled(env)) return { ...DISABLED };
   if (!isAmount(amountCents)) return invalidAmount();
-  return chargeResult(await stripeRequest(env, 'POST', '/payment_intents', {
+  const r = await stripeRequest(env, 'POST', '/payment_intents', {
     amount: amountCents,
     currency: 'usd',
     customer: customerId,
-    payment_method: paymentMethodId,
     allowed_payment_method_types: ['card'],
-    confirm: true,
-    ...presence(offSession),
     description: description || undefined,
-    // How a webhook finds its way back to the order, even if our own
-    // response never arrived.
     metadata: { order_id: orderId, kind },
-  }, idempotencyKey));
+  }, idempotencyKey);
+  if (!r.ok) return failure(r);
+  return { ok: true, id: r.data.id, status: r.data.status, error: null, requires_action: false };
 }
 
-/** Try an unpaid PaymentIntent again. It can only ever succeed once. */
+/**
+ * Charge a saved card with a PaymentIntent. An intent can only succeed once,
+ * however many times this is sent.
+ */
 export async function confirmCharge(env, id, { paymentMethodId, idempotencyKey, offSession = true }) {
   if (!stripeEnabled(env)) return { ...DISABLED };
-  const r = chargeResult(await stripeRequest(env, 'POST', `/payment_intents/${enc(id)}/confirm`,
-    { payment_method: paymentMethodId, ...presence(offSession) }, idempotencyKey));
+  const r = chargeResult(await stripeRequest(env, 'POST', `/payment_intents/${enc(id)}/confirm`, {
+    payment_method: paymentMethodId,
+    // Only the booking is charged with the customer looking at the screen,
+    // so only then can their bank ask them something.
+    ...(offSession ? { off_session: true } : { use_stripe_sdk: true }),
+  }, idempotencyKey));
   return { ...r, id: r.id ?? id };
 }
 
 const intentOf = (pi) => ({
   id: pi.id, status: pi.status, amount: pi.amount, amount_received: pi.amount_received,
-  payment_method: pi.payment_method, client_secret: pi.client_secret, metadata: pi.metadata ?? {},
+  payment_method: pi.payment_method, client_secret: pi.client_secret,
+  error: pi.last_payment_error ?? null,
 });
 
-/** How a PaymentIntent stands now. { ok, intent } with intent null if there is none. */
+/** How a PaymentIntent stands now: { ok, intent }. */
 export async function readIntent(env, id) {
   const r = await stripeRequest(env, 'GET', `/payment_intents/${enc(id)}`);
-  if (r.ok) return { ok: true, intent: intentOf(r.data) };
-  return r.http === 404 ? { ok: true, intent: null } : failure(r);
-}
-
-/**
- * The PaymentIntent for a charge whose response was lost, by the order id
- * we put on it. A paid one is returned ahead of any other.
- */
-export async function findIntent(env, { customerId, orderId, kind, since }) {
-  const r = await stripeRequest(env, 'GET', '/payment_intents',
-    { customer: customerId, created: { gte: since }, limit: 100 });
-  if (!r.ok) return failure(r);
-  const mine = r.data.data.filter((pi) => pi.metadata?.order_id === orderId && pi.metadata?.kind === kind);
-  const hit = mine.find((pi) => pi.status === 'succeeded') ?? mine[0];
-  // More pages means "not here" would be a guess.
-  if (!hit && r.data.has_more) return { ...failure({ error: {}, unknown: true }) };
-  return { ok: true, intent: hit ? intentOf(hit) : null };
+  return r.ok ? { ok: true, intent: intentOf(r.data) } : failure(r);
 }
 
 /**
@@ -390,6 +382,8 @@ export const refundWentOut = (status) => status !== 'failed' && status !== 'canc
 export async function listRefunds(env, paymentIntentId) {
   const r = await stripeRequest(env, 'GET', '/refunds', { payment_intent: paymentIntentId, limit: 100 });
   if (!r.ok) return failure(r);
+  // A partial list would make "not on it" a guess.
+  if (r.data.has_more) return failure({ error: {}, unknown: true });
   return {
     ok: true,
     refunds: r.data.data.map((x) => ({
@@ -494,6 +488,21 @@ export async function endSubscription(env, id) {
 
 export async function retrieveSubscription(env, id) {
   return subResult(await stripeRequest(env, 'GET', `/subscriptions/${enc(id)}`));
+}
+
+/**
+ * The subscription started for a membership, found by the membership id we
+ * put on it. For a join whose response was lost. { ok, sub } with sub null
+ * if Stripe has none.
+ */
+export async function findSubscription(env, { customerId, membershipId }) {
+  const r = await stripeRequest(env, 'GET', '/subscriptions',
+    { customer: customerId, status: 'all', limit: 100 });
+  if (!r.ok) return failure(r);
+  const mine = r.data.data.map(readSubscription).filter((s) => s.membership_id === membershipId);
+  const sub = mine.find((s) => !['canceled', 'incomplete_expired'].includes(s.status)) ?? mine[0] ?? null;
+  if (!sub && r.data.has_more) return failure({ error: {}, unknown: true });
+  return { ok: true, sub };
 }
 
 const setCancel = async (env, id, value) => subResult(await stripeRequest(
