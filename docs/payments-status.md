@@ -1,60 +1,78 @@
-# Payments: merged, switched off, NOT ready for keys
+# Payments: merged, switched off, NOT ready for live keys
 
-Last updated 2026-12-30.
+Last updated 2026-12-31.
 
-The Stripe code in `functions/_shared/stripe.js`, `payments.js`, `stripe-events.js`,
-`functions/api/stripe/webhook.js` and `functions/api/payments/*` is in `main` but does
-nothing until real Stripe keys are set. With keys absent or placeholder it makes no
-request to Stripe, writes no payment row, and the webhook answers 503. That was checked
-across 198 key combinations by an independent review.
+The Stripe code (`functions/_shared/stripe.js`, `payments.js`, `stripe-events.js`,
+`functions/api/stripe/webhook.js`, `functions/api/payments/*`) is in `main` but does
+nothing until real Stripe keys are set. With keys absent, placeholder or mismatched it
+makes no request to Stripe, writes no payment row, and the webhook answers 503. Three
+independent reviews have each re-checked that.
 
-It is **not wired** into booking, delivery settlement, cancellation or membership, and
-**no Stripe key of any kind should be set on the production database yet**. Test keys
-are fine on a non-production database.
+It is **not wired** into booking, delivery settlement, cancellation or membership.
+**No Stripe key of any kind goes on the production database yet.**
 
-## Why not
+## Where it stands after three review rounds
 
-Three rounds of fixes, two independent reviews. The second review's nine
-findings are fixed on `lane3`, each with a regression test (`R1` to `R9` in
-`tests/payments.test.mjs`) and a randomized test that goes looking for more
-(`tests/payments-fuzz.test.mjs`). **No independent review has seen those fixes**,
-nothing has been run against real Stripe, and nothing calls `reconcilePending`,
-which has to run on a schedule.
+**Order money (booking charge, fuel charge, corrections, cash switch, refunds, late
+fee): sound under test.** The third review found no double charge, over-refund or
+unlisted stuck money on orders across 40,000 generated failure sequences, and confirmed
+the nine second-round findings fixed (two of them only partly, see below). None of it
+has run against real Stripe.
 
-What each one was, and what stops it now:
+**Membership billing: not sound.** Open, reproduced:
 
-1. **One payment counted twice, then refunded.** The PaymentIntent id is written
-   down before it is charged, news of it goes to the latest attempt only, and a
-   unique index allows one collected row per payment.
-2. **An error on a retry read as proof of failure.** Only what Stripe says about
-   the payment, refund or subscription itself closes an attempt.
-3. **An old, refunded payment marking a new charge paid.** The order's intent
-   pointer is no longer used to decide anything.
-4. **Refunds that could never be made.** Taken from every charge with something
-   left, each up to its own amount. What cannot be returned is listed.
-5. **Refunds made by hand ignored.** Recorded as ledger rows and counted.
-6. **Two at once.** A charge or refund is claimed only if nothing has happened to
-   that money since it was worked out.
-7. **Dead ends.** `paymentsNeedingAttention` and `reconcilePending`.
-8. **Orphaned subscriptions.** Noted before anything is asked of Stripe, and
-   ended by the job.
-9. **Wording.** The receipt says how much was paid and how much was not.
+1. **A cancelled member keeps being billed and nobody is told.** A join succeeds at
+   Stripe but the response is lost; the member presses Cancel while the row is on hold;
+   our flag is set but Stripe is never told; the membership later closes on our side
+   while Stripe renews it. Nothing lists it. The member can also join again, leaving
+   two live subscriptions.
+2. The same blind spot via an end date set in the Stripe dashboard, and via a lost
+   resume response.
+3. Cancel and resume have no recovery path when their outcome is unknown, though the
+   docs say the reconcile job covers them.
 
-## Before keys go in
+**Other open items**
 
-- Migration `0007` applied, **before** the code that reads it is deployed.
-- A third independent review clean.
-- `reconcilePending` running on a schedule, and `paymentsNeedingAttention` on the
-  ops dashboard.
-- The calls wired, with the settlement guards in `delivery.js` and `status.js` inside
-  the `UPDATE` conditions.
-- The Stripe test-mode checklist in `docs/payments.md` completed against real Stripe
-  test mode on a non-production database, including "decline, retry, webhook first"
-  and repeated gallons corrections.
-- The key-day SQL in `docs/payments.md` run, and a decision made about existing
-  members and unpaid bookings.
+4. A late cancel of a booking whose charge never went through (card needed bank
+   approval, never given) skips the $25 fee the customer was shown. Needs a client
+   decision: collect it, or waive it and say so.
+5. `settleIfCancelled` does not follow the documented result shape, so wiring ops
+   cancel from the docs would show an error on every cancel.
+6. Smaller: a failed product lookup during a join leaves a row the job cannot resolve;
+   `abandonBooking` on a zero-total covered visit wipes a late fee; ops screens must
+   not trust `fuel_payment_status = 'paid'` alone after a correction.
+
+## Deploy order
+
+`migrations/0007_payments_integrity.sql` must be applied before this code is deployed,
+even with payments off. The customer order screen reads a view it creates; without it,
+a late cancel that leaves a balance is saved but answers 500 and that order's screen
+then fails. Applying 0007 early is harmless. It fails cleanly if the payments ledger
+already has conflicting rows; production should have none
+(`SELECT COUNT(*) FROM payments`).
+
+## Before test keys (non-production database only)
+
+- Booking, delivery settlement and customer cancel may be wired and tried in Stripe
+  test mode now. Membership and ops cancel stay unwired until items 1–3 and 5 are
+  fixed and reviewed.
+- A thrown error from a charge function means "outcome unknown", never "failed": a
+  route must not cancel a booking in a `catch`.
+
+## Before live keys
+
+- Items 1–6 closed, with a clean independent review of membership.
+- The Stripe test-mode checklist in `docs/payments.md` completed against real Stripe.
+- `reconcilePending` running on a schedule. Pages has no scheduled functions, so this
+  is likely a small separate Worker. Budget: up to ~860 D1 queries and ~160 Stripe
+  requests per run at the default limit of 20 rows; the Workers Free plan allows 50
+  subrequests per invocation, so use a paid plan or a lower limit.
+- `paymentsNeedingAttention` shown in ops, hidden until key day (it lists unpaid
+  orders before then).
+- The key-day SQL in `docs/payments.md` run, and decisions made on bookings already on
+  the calendar and existing members.
 - Attorney wording in place for charging the saved card after delivery and for
   automatic renewal.
 
-Schema: `0004_payments.sql` is frozen once applied. Any further payments schema change
-is a new migration (`0007` onward).
+Schema: `0004` and `0007` are frozen once applied. Further payments schema changes are
+`0008` onward.
