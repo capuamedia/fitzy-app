@@ -72,7 +72,9 @@ export async function onRequestPost({ request, env, params }) {
     if (leaving) sets.push(`${leaving} = NULL`);
     // The fee goes with the cancellation. Left behind, a later second
     // cancellation would show the customer a fee from the first one.
-    sets.push(`cancelled_at = NULL`, `cancellation_reason = NULL`, `cancellation_fee_cents = 0`);
+    sets.push(`cancelled_at = NULL`, `cancellation_reason = NULL`, `cancellation_fee_cents = 0`,
+              `cancellation_refund_cents = NULL`, `cancellation_owed_cents = NULL`,
+              `refund_status = NULL`);
     if (undoingSettlement) {
       sets.push('fuel_total_cents = NULL', 'settlement_method = NULL',
                 'fuel_rate_source_date = NULL');
