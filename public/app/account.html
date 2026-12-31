@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0C1626">
+<title>Account · Fitzy</title>
+<link rel="icon" href="/assets/icons/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/assets/icons/icon-16.png" sizes="16x16" type="image/png">
+<!-- iOS applies its own rounded mask, so this one is a full-bleed square
+     with no transparency; the pre-rounded icon would go black at the
+     corners. -->
+<link rel="apple-touch-icon" href="/assets/icons/icon-apple-180.png">
+<!-- use-credentials so the manifest fetch carries the visitor's cookies.
+     Without it the browser fetches it anonymously, which behind an auth
+     gate gets redirected and drops "Add to Home Screen" back to a
+     generic icon. -->
+<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700;800&family=Barlow+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/fitzy.css">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/membership.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hdr">
+    <a class="hdr__back" href="/app/home.html" aria-label="Back" style="color:#fff;text-decoration:none">←</a>
+    <img class="hdr__logo" src="/assets/fitzy-badge.png" alt="Fitzy Mobile Fueling">
+  </header>
+
+  <main class="app__body">
+    <h1 class="page-title">Account</h1>
+
+    <!-- Status first, and no sales button: this is a hub, not a pitch. -->
+    <a class="card memcard" id="mem" href="/app/membership.html">
+      <span class="memcard__main">
+        <span class="rowcard__title"><span id="mem-title">Membership</span><span id="mem-chip" class="chip chip--status" hidden></span></span>
+        <span class="help" id="mem-sub"></span>
+      </span>
+      <span class="rowcard__chevron">›</span>
+    </a>
+
+    <p class="error-text" id="load-error" hidden>We couldn't load your details. Check your connection and reload.</p>
+
+    <form class="card form" id="form" novalidate hidden>
+      <div class="label label--ink">Your details</div>
+      <div class="field">
+        <label class="field-label" for="first">First name</label>
+        <input class="input" id="first" autocomplete="given-name" maxlength="60">
+      </div>
+      <div class="field">
+        <label class="field-label" for="last">Last name</label>
+        <input class="input" id="last" autocomplete="family-name" maxlength="60">
+      </div>
+      <div class="field">
+        <label class="field-label" for="email">Email <span class="help">— optional</span></label>
+        <input class="input" id="email" type="email" inputmode="email" autocomplete="email" maxlength="160">
+      </div>
+      <div class="field">
+        <label class="field-label" for="phone">Mobile number</label>
+        <input class="input" id="phone" readonly aria-describedby="phone-help">
+        <span class="help" id="phone-help" style="padding:6px 18px 0">This is how you sign in. <a id="call">Call us to change it</a>.</span>
+      </div>
+
+      <!--
+        Two consents, never one. Service and marketing texts are separate
+        permissions under TCPA. PLACEHOLDER: the wording under each is
+        pending attorney review; when it changes, bump CONSENT_VERSION in
+        functions/api/account/profile.js.
+      -->
+      <div class="consentgroup">
+        <div class="label label--ink">Your deliveries</div>
+        <label class="consent consent--box" for="c-sms">
+          <span class="checkbox" id="cb-sms" aria-hidden="true"></span>
+          <input type="checkbox" id="c-sms">
+          <span class="consent__text">Text me about my deliveries.
+            <small>Confirmations, when the truck is on the way, and receipts. Message and data rates may apply.</small>
+          </span>
+        </label>
+        <div class="warn warn--sm" id="sms-warn" role="status" hidden></div>
+      </div>
+      <div class="consentgroup">
+        <div class="label label--ink">Offers and news</div>
+        <label class="consent consent--box" for="c-mkt">
+          <span class="checkbox" id="cb-mkt" aria-hidden="true"></span>
+          <input type="checkbox" id="c-mkt">
+          <span class="consent__text">Text me offers and news.
+            <small>Occasional, and separate from your delivery updates. You can turn this off any time.</small>
+          </span>
+        </label>
+        <p class="help" id="mkt-note" role="status" hidden></p>
+      </div>
+
+      <div>
+        <button class="btn btn--primary is-disabled" type="submit" id="save">Save changes</button>
+        <p class="btn-reason" id="save-note" role="status" hidden></p>
+      </div>
+    </form>
+
+    <div class="card card--flush">
+      <a class="card__row linkrow" href="/app/vehicles.html"><span>My vehicles</span><span class="rowcard__chevron">›</span></a>
+      <a class="card__row linkrow" href="/app/locations.html"><span>My addresses</span><span class="rowcard__chevron">›</span></a>
+      <a class="card__row linkrow" href="/app/payment.html"><span>Payment method</span><span class="rowcard__chevron">›</span></a>
+      <a class="card__row linkrow" href="/app/orders.html"><span>Past deliveries</span><span class="rowcard__chevron">›</span></a>
+    </div>
+
+    <div class="card card--flush">
+      <a class="card__row linkrow" href="/legal/terms.html"><span>Terms of Service</span><span class="rowcard__chevron">›</span></a>
+      <a class="card__row linkrow" href="/legal/privacy.html"><span>Privacy Policy</span><span class="rowcard__chevron">›</span></a>
+    </div>
+
+    <button class="textlink" type="button" id="signout" style="margin:18px auto 0">Sign out</button>
+  </main>
+
+  <footer class="band"></footer>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+
+let saved = null;
+
+$('signout').addEventListener('click', async () => {
+  try { await fetch('/api/auth/logout', { method: 'POST' }); } catch { /* leaving anyway */ }
+  location.replace('/app/');
+});
+
+const note = (msg, isError = false) => {
+  $('save-note').hidden = !msg;
+  $('save-note').textContent = msg || '';
+  $('save-note').classList.toggle('error-text', isError);
+};
+
+/* Only what changed is sent, so saving a new email can never re-grant or
+   re-stamp a text consent the customer did not touch. */
+function changes() {
+  const out = {};
+  if ($('first').value.trim() !== saved.first_name) out.first_name = $('first').value;
+  if ($('last').value.trim() !== saved.last_name) out.last_name = $('last').value;
+  if ($('email').value.trim() !== (saved.email ?? '')) out.email = $('email').value;
+  if ($('c-sms').checked !== saved.sms_service.on) out.sms_service_consent = $('c-sms').checked;
+  if ($('c-mkt').checked !== saved.sms_marketing.on) out.sms_marketing_consent = $('c-mkt').checked;
+  return out;
+}
+
+function refresh() {
+  $('cb-sms').classList.toggle('is-checked', $('c-sms').checked);
+  $('cb-mkt').classList.toggle('is-checked', $('c-mkt').checked);
+
+  $('sms-warn').hidden = $('c-sms').checked;
+  $('sms-warn').textContent = $('c-sms').checked ? '' : saved.service_off_warning;
+
+  /* Shown before the change is saved: agreeing has to come after reading. */
+  const turningOn = $('c-mkt').checked && !saved.sms_marketing.on;
+  const since = $('c-mkt').checked && saved.sms_marketing.since_label;
+  $('mkt-note').hidden = !turningOn && !since;
+  $('mkt-note').textContent = turningOn
+    ? `By saving this you agree to get marketing texts from Fitzy at ${saved.phone}. You can use Fitzy without agreeing to this.`
+    : since ? `You agreed to offer texts on ${since}.` : '';
+
+  $('save').classList.toggle('is-disabled', !Object.keys(changes()).length);
+}
+
+function fill(profile) {
+  saved = profile;
+  $('first').value = profile.first_name;
+  $('last').value = profile.last_name;
+  $('email').value = profile.email ?? '';
+  $('phone').value = profile.phone;
+  $('c-sms').checked = profile.sms_service.on;
+  $('c-mkt').checked = profile.sms_marketing.on;
+  if (profile.support_phone) {
+    $('call').href = `tel:${profile.support_phone.tel}`;
+    $('call').textContent = `Call us to change it: ${profile.support_phone.display}`;
+  }
+  refresh();
+}
+
+$('form').addEventListener('input', () => { note(null); refresh(); });
+
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const body = changes();
+  if (!Object.keys(body).length) return note('Make a change to save.');
+
+  const btn = $('save');
+  btn.disabled = true;
+  btn.textContent = 'Saving…';
+  try {
+    const res = await fetch('/api/account/profile', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (res.status === 401) return location.replace('/app/');
+    const reply = await res.json();
+    if (!res.ok) return note(reply.error || 'Could not save that.', true);
+    fill(reply.profile);
+    note('Saved.');
+  } catch {
+    note('Network problem. Try again.', true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Save changes';
+  }
+});
+
+function drawMembership(d) {
+  const chip = (text, cls) => {
+    $('mem-chip').hidden = false;
+    $('mem-chip').textContent = text;
+    $('mem-chip').classList.add(cls);
+  };
+  if (!d.member) {
+    $('mem-title').textContent = 'No membership';
+    $('mem-sub').textContent = d.zone
+      ? `You pay ${d.zone.per_visit} per visit in ${d.zone.name}. See if a plan costs less.`
+      : 'Add an address we serve to see prices.';
+    return;
+  }
+  const m = d.membership;
+  $('mem-title').textContent = m.name;
+  if (m.state === 'active') {
+    chip('Active', 'chip--amber');
+    $('mem-sub').textContent = `${m.visits.used} of ${m.visits.included} visits used · renews ${m.renews_on_label}`;
+    if (m.is_test) $('mem-sub').textContent = `${m.visits.used} of ${m.visits.included} visits used · test membership`;
+  } else if (m.state === 'cancelling') {
+    chip('Cancelling', 'chip--cancelled');
+    $('mem-sub').textContent = `Ends ${m.cycle_end_label} · ${m.visits.left === 1 ? '1 visit' : `${m.visits.left} visits`} left`;
+  } else if (m.state === 'past_due') {
+    chip('Payment issue', 'chip--problem');
+    $('mem-sub').textContent = 'Update your card to use your visits.';
+  } else {
+    chip('On hold', 'chip--cancelled');
+    $('mem-sub').textContent = 'Your visits are on hold.';
+  }
+}
+
+/* Loaded separately so a problem with one never blanks the other. */
+fetch('/api/membership')
+  .then((r) => (r.ok ? r.json() : null))
+  .then((d) => d && drawMembership(d))
+  .catch(() => { /* the card still links to the membership page */ });
+
+try {
+  const res = await fetch('/api/account/profile');
+  if (res.status === 401) location.replace('/app/');
+  else if (!res.ok) $('load-error').hidden = false;
+  else {
+    fill((await res.json()).profile);
+    $('form').hidden = false;
+  }
+} catch { $('load-error').hidden = false; }
+</script>
+</body>
+</html>

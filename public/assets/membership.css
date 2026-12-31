@@ -1,0 +1,110 @@
+/* ==========================================================================
+   Fitzy — membership and account
+   Loaded after app.css. Only what these two screens add.
+   ========================================================================== */
+
+/* Screens here swap whole sections and move focus to the new heading, so
+   the heading takes focus without drawing a ring around itself. */
+.page-title:focus { outline: 0; }
+
+/* fitzy.css turns every hovered link amber, which makes a link styled as an
+   amber button lose its label. And its .btn-reason grey outranks the red of
+   .error-text when a reason line is reporting an error. */
+a.btn--primary:hover { color: var(--navy-ink); }
+a.btn--secondary:hover { color: var(--on-navy); }
+.btn-reason.error-text { color: var(--red); }
+
+.view { display: flex; flex-direction: column; gap: 14px; }
+
+/* The real checkbox is visually hidden, so its focus has to show on the
+   drawn one. */
+.consent--box { position: relative; min-height: 44px; font-size: 14.5px; }
+.consent--box input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.consent--box input:focus-visible + .consent__text { outline: 2px solid var(--navy-ink); outline-offset: 4px; border-radius: 4px; }
+
+/* --- the offer ------------------------------------------------------------ */
+
+.zoneline { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 4px; }
+
+/* A definition, not an offer, so it is a ruled band rather than a card. */
+.visitdef {
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  padding: 13px 2px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.plan { display: flex; flex-direction: column; gap: 10px; }
+.plan--lead { border: 2px solid var(--amber); }
+.plan__price {
+  font-weight: 700;
+  font-size: 32px;
+  line-height: 1.1;
+  color: var(--navy-ink);
+  font-variant-numeric: tabular-nums;
+}
+.plan__price small { font-weight: 400; font-size: 15px; color: var(--text-muted); }
+.plan__list { list-style: none; border-top: 1px solid var(--divider); padding-top: 10px; font-size: 14.5px; line-height: 1.45; }
+.plan__list li { position: relative; padding: 4px 0 4px 24px; }
+.plan__list li::before {
+  content: '';
+  position: absolute; left: 2px; top: 9px;
+  width: 11px; height: 6px;
+  border-left: 2.5px solid var(--amber);
+  border-bottom: 2.5px solid var(--amber);
+  transform: rotate(-45deg);
+}
+.plan__note { font-size: 13.5px; font-weight: 600; color: var(--amber-ink); }
+
+/* --- the renewal terms -----------------------------------------------------
+   Terms and consent share one bordered block on purpose. The law wants them
+   next to each other, so nothing goes between them, nothing here collapses,
+   and none of it drops below 14px.
+   -------------------------------------------------------------------------- */
+
+.terms { background: var(--white); border: 2px solid var(--navy-ink); border-radius: var(--r-card); padding: 18px; }
+.terms__title { font-size: 18px; font-weight: 700; color: var(--navy-ink); }
+.terms__row { padding: 12px 0; border-bottom: 1px solid var(--divider); font-size: 15px; line-height: 1.45; }
+.terms__row .label { margin-bottom: 3px; font-size: 12px; }
+.terms .consent { padding-top: 14px; }
+
+#confirm-covers { font-size: 14px; }
+
+/* --- the member's plan ---------------------------------------------------- */
+
+.status__head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.status__name { font-size: 20px; font-weight: 700; color: var(--navy-ink); }
+.status__when { border-top: 1px solid var(--divider); margin-top: 12px; padding-top: 12px; font-size: 15px; line-height: 1.45; }
+.status__when .help { margin-top: 2px; }
+
+.chip--problem { background: #FBE9E6; color: var(--red); }
+
+.used { font-size: 26px; font-weight: 700; color: var(--navy-ink); font-variant-numeric: tabular-nums; }
+
+/* Visits are countable, so one block each and never a continuous bar. */
+.segments { display: flex; gap: 6px; margin: 12px 0; }
+.segments i { flex: 1; height: 14px; border-radius: 6px; border: 1.5px solid var(--ring); background: var(--white); }
+.segments i.is-used { background: var(--amber); border-color: var(--amber); }
+
+.inset { background: var(--bg); border-radius: 10px; padding: 11px 13px; font-size: 14px; line-height: 1.5; }
+.visitrow { display: flex; gap: 10px; font-size: 14px; padding: 8px 0; border-top: 1px solid var(--divider); }
+.visitrow b { flex: none; }
+.visitrow span:nth-child(2) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.problem { background: var(--white); border: 1.5px solid var(--red); border-radius: var(--r-card); padding: 16px 18px; font-size: 14.5px; line-height: 1.5; }
+.problem b { display: block; color: var(--red); font-size: 16px; margin-bottom: 3px; }
+
+button.card__row { width: 100%; background: none; border-left: 0; border-right: 0; border-bottom: 0; text-align: left; font-family: inherit; cursor: pointer; }
+.linkrow--danger { color: var(--red); }
+.plainlist { list-style: none; font-size: 15px; line-height: 1.5; }
+.plainlist li { padding: 9px 0; border-top: 1px solid var(--divider); }
+.plainlist li:first-child { border-top: 0; padding-top: 0; }
+.plainlist li:last-child { padding-bottom: 0; }
+
+/* --- account -------------------------------------------------------------- */
+
+.memcard { display: flex; align-items: center; gap: 12px; text-decoration: none; color: var(--text); }
+.memcard__main { flex: 1; min-width: 0; }
+.input[readonly] { background: #F0EEE9; color: var(--text-muted); }
+.consentgroup { border-top: 1px solid var(--divider); padding-top: 14px; }
