@@ -1,0 +1,193 @@
+/* ==========================================================================
+   Fitzy — order screens
+   --------------------------------------------------------------------------
+   Order detail, the cancel step and the delivery list. Loaded after app.css.
+   Everything here is a piece the booking and account screens do not have;
+   cards, chips, charge blocks and buttons come from fitzy.css.
+   ========================================================================== */
+
+.view { display: flex; flex-direction: column; gap: 14px; }
+.view > .btn + .btn { margin-top: -2px; }
+.view h1:focus { outline: 0; }   /* focused by script on a view change */
+.stack-title { padding-left: 2px; }
+
+.chip--no_access { background: var(--amber-chip); color: var(--amber-ink); }
+
+/* --- status banner ------------------------------------------------------- */
+
+.statusbar {
+  background: var(--navy-soft);
+  color: var(--on-navy);
+  border-radius: var(--r-card);
+  padding: 18px 20px;
+}
+.statusbar__word {
+  font: 800 26px 'Barlow Condensed', 'Barlow', sans-serif;
+  letter-spacing: .6px;
+  text-transform: uppercase;
+  line-height: 1.1;
+}
+.statusbar__sub { font-size: 14px; line-height: 1.45; color: var(--on-navy-sub); margin-top: 4px; }
+
+/* The window is what someone opens this page to check. */
+.when__date { font-weight: 700; font-size: 20px; color: var(--navy-ink); margin-top: 6px; }
+.when__time { font-size: 16px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+/* --- timeline ------------------------------------------------------------ */
+
+.timeline { list-style: none; }
+.timeline__step { position: relative; padding: 0 0 20px 38px; }
+.timeline__step:last-child { padding-bottom: 0; }
+/* `* { box-sizing }` does not reach pseudo-elements, so it is set here. */
+.timeline__step::before {
+  content: '';
+  box-sizing: border-box;
+  position: absolute;
+  left: 3px; top: 1px;
+  width: 20px; height: 20px;
+  border-radius: 50%;
+  background: var(--white);
+  border: 1.5px solid var(--ring);
+  z-index: 1;
+}
+/* The connector belongs to the step it leaves, coloured once that is done. */
+.timeline__step:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 12px; top: 11px; bottom: -11px;
+  width: 2px;
+  background: var(--border);
+}
+.timeline__step.is-done::before {
+  border-color: var(--amber);
+  background: var(--amber)
+    url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M5 12.5l4.5 4.5L19 7' stroke='%230C1626' stroke-width='3.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>")
+    center / 76% no-repeat;
+}
+.timeline__step.is-done::after { background: var(--amber); }
+.timeline__step.is-current::before {
+  left: 0; top: -2px;
+  width: 26px; height: 26px;
+  border: 0;
+  background: var(--amber);
+  box-shadow: 0 0 0 5px rgba(232, 160, 32, 0.22);
+}
+.timeline__step.is-stopped::before { border: 5px solid var(--text-muted); }
+.timeline__label { font-size: 15px; font-weight: 600; }
+.timeline__step.is-current .timeline__label { font-weight: 700; color: var(--navy-ink); }
+.timeline__step.is-upcoming .timeline__label { font-weight: 400; color: var(--text-muted); }
+.timeline__note { font-size: 13px; line-height: 1.4; color: var(--text-dim); margin-top: 1px; }
+
+/* --- label over value rows ------------------------------------------------ */
+
+.fact__value { font-size: 15px; line-height: 1.45; margin-top: 4px; }
+.fact__value small { display: block; font-size: 13px; color: var(--text-dim); margin-top: 3px; }
+
+.split { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.split__main { min-width: 0; font-size: 15px; font-weight: 600; }
+.split__main small { display: block; font-weight: 400; font-size: 13px; color: var(--text-dim); margin-top: 1px; }
+
+.line small { display: block; font-size: 12px; color: var(--text-muted); margin-top: 1px; }
+
+/* --- what happens next ---------------------------------------------------- */
+
+.nextsteps { list-style: none; counter-reset: next; display: flex; flex-direction: column; gap: 14px; }
+.nextsteps li { counter-increment: next; position: relative; padding-left: 38px; font-size: 14.5px; line-height: 1.45; min-height: 26px; }
+.nextsteps li::before {
+  content: counter(next);
+  position: absolute;
+  left: 0; top: -2px;
+  width: 26px; height: 26px;
+  border-radius: 50%;
+  background: var(--amber-chip);
+  color: var(--amber-ink);
+  font-weight: 700;
+  font-size: 13px;
+  display: flex; align-items: center; justify-content: center;
+}
+
+/* --- receipt ---------------------------------------------------------------
+   Gallons, then the photo that proves them, then the money. The order is the
+   argument, so the photo is full width and never behind a link.
+   -------------------------------------------------------------------------- */
+
+.gallons { font-weight: 700; font-size: 32px; line-height: 1.1; color: var(--navy-ink); font-variant-numeric: tabular-nums; margin-top: 4px; }
+.gallons span { font-size: 18px; }
+
+.proof { display: grid; gap: 10px; margin-top: 8px; }
+.proof--pair { grid-template-columns: 1fr 1fr; }
+.proof__item { display: block; width: 100%; text-align: left; background: none; border: 0; cursor: pointer; font-family: 'Barlow', sans-serif; color: var(--text); }
+.proof__item img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  background: var(--chip-bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.proof__cap { display: block; font-size: 12px; color: var(--text-muted); margin-top: 5px; }
+.proof__none {
+  display: flex; align-items: center; justify-content: center;
+  aspect-ratio: 16 / 9;
+  padding: 16px;
+  text-align: center;
+  font-size: 13.5px;
+  color: var(--text-muted);
+  border: 1.5px dashed var(--ring);
+  border-radius: 10px;
+}
+
+.sum { border-top: 1px solid var(--divider); margin-top: 14px; padding-top: 8px; }
+.sum .line:first-child { font-weight: 700; }
+
+.line--grand { font-weight: 700; font-size: 20px; color: var(--navy-ink); border-top: 2px solid var(--navy-ink); margin-top: 8px; padding-top: 12px; }
+
+.viewer { width: 100vw; height: 100dvh; max-width: none; max-height: none; border: 0; background: #0A0F18; color: var(--on-navy); }
+.viewer[open] { display: flex; flex-direction: column; }
+.viewer::backdrop { background: #0A0F18; }
+.viewer img { flex: 1; min-height: 0; width: 100%; object-fit: contain; }
+.viewer__bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px calc(14px + env(safe-area-inset-bottom)); font-size: 13.5px; }
+.viewer__close { height: 44px; padding: 0 18px; border: 0; border-radius: var(--r-pill); background: rgba(255, 255, 255, .15); color: var(--on-navy); font: 700 14px 'Barlow', sans-serif; cursor: pointer; }
+
+/* --- cancelling ------------------------------------------------------------
+   Red is rationed: an outline when cancelling would cost something, and the
+   one filled red button is the tap that does it.
+   -------------------------------------------------------------------------- */
+
+.btn--danger-outline { background: var(--white); color: var(--red); border: 1.5px solid var(--red); }
+.cancel-hint { text-align: center; font-size: 13px; color: var(--text-muted); margin-top: -4px; }
+.cancel-hint.is-fee { color: var(--red); font-weight: 600; }
+
+.warn--fee { background: #FBEFED; border-left-color: var(--red); }
+.warn--fee .warn__title { color: var(--red); font-size: 22px; line-height: 1.2; }
+
+.reasons { border: 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.reasons legend { margin-bottom: 10px; }
+.reason {
+  display: flex; align-items: center; gap: 12px;
+  min-height: 50px;
+  padding: 0 18px;
+  background: var(--white);
+  border: 1px solid var(--border);
+  border-radius: var(--r-input);
+  font-size: 15px;
+  cursor: pointer;
+}
+.reason input { width: 20px; height: 20px; accent-color: var(--amber); }
+
+.toast--top { margin-bottom: 14px; }
+.actions { display: flex; flex-direction: column; align-items: center; gap: 20px; padding: 8px 0; text-align: center; }
+.actions .textlink { text-decoration: none; }
+
+/* --- delivery list --------------------------------------------------------- */
+
+a.rowcard { text-decoration: none; }
+a.rowcard:hover { color: var(--text); }
+.rowcard__foot { display: flex; justify-content: space-between; gap: 12px; font-size: 13.5px; margin-top: 6px; }
+.rowcard__foot span:last-child { font-weight: 700; color: var(--navy-ink); font-variant-numeric: tabular-nums; text-align: right; }
+.month { margin-top: 10px; padding-left: 2px; }
+.skeleton--card { height: 96px; border-radius: var(--r-card); }
+
+.contact-row { display: flex; gap: 24px; margin-top: 10px; }
+.contact-row .textlink { text-decoration: none; }

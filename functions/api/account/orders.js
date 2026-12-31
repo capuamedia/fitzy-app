@@ -15,7 +15,7 @@ import {
 } from '../../_shared/lib.js';
 import { LIVE_ORDER_STATUSES } from '../../_shared/profile.js';
 
-const STATUS_LABELS = {
+export const STATUS_LABELS = {
   // Shorter than the ops wording on purpose: this sits in a chip next to
   // the date on a phone, and "Not yet confirmed" wraps the row.
   scheduled: 'Pending',
@@ -43,7 +43,7 @@ function addDays(iso, n) {
 }
 
 /** 'YYYY-MM-DD' -> 'Today', 'Tomorrow', or "Tuesday, Nov 4". */
-function readableDate(iso, today) {
+export function readableDate(iso, today) {
   if (iso === today) return 'Today';
   if (iso === addDays(today, 1)) return 'Tomorrow';
   const [y, m, d] = iso.split('-').map(Number);
@@ -52,7 +52,7 @@ function readableDate(iso, today) {
 }
 
 /** '08:00' -> '8am', '12:30' -> '12:30pm'. */
-function readableTime(hhmm) {
+export function readableTime(hhmm) {
   const [h, m] = hhmm.split(':').map(Number);
   const suffix = h >= 12 ? 'pm' : 'am';
   const hour = h % 12 === 0 ? 12 : h % 12;

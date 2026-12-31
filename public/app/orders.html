@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0C1626">
+<title>Your deliveries · Fitzy</title>
+<link rel="icon" href="/assets/icons/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/assets/icons/icon-16.png" sizes="16x16" type="image/png">
+<link rel="apple-touch-icon" href="/assets/icons/icon-apple-180.png">
+<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700;800&family=Barlow+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/fitzy.css">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/order.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hdr">
+    <a class="hdr__back" href="/app/home.html" aria-label="Back" style="color:#fff;text-decoration:none">←</a>
+    <img class="hdr__logo" src="/assets/fitzy-badge.png" alt="Fitzy Mobile Fueling">
+  </header>
+
+  <main class="app__body">
+    <h1 class="page-title">Your deliveries</h1>
+
+    <div class="rows" id="loading" aria-label="Loading">
+      <span class="skeleton skeleton--card"></span>
+      <span class="skeleton skeleton--card"></span>
+      <span class="skeleton skeleton--card"></span>
+    </div>
+
+    <div id="error" role="alert" hidden>
+      <div class="warn">We can't load your deliveries right now.</div>
+      <button class="btn btn--primary" type="button" id="retry" style="margin-top:12px">Try again</button>
+    </div>
+
+    <section id="upcoming" hidden>
+      <h2 class="label label--ink month">Coming up</h2>
+      <div class="rows" id="upcoming-rows" style="margin-top:10px"></div>
+    </section>
+
+    <section class="rows" id="past" hidden></section>
+
+    <!-- Someone with a delivery on the way has not "never ordered", so the
+         first-run message only shows when both lists are empty. -->
+    <p class="help" id="none-past" hidden>Finished deliveries will show up here with the full receipt.</p>
+    <p class="help" id="capped" hidden></p>
+
+    <div class="empty" id="empty" hidden>
+      <div class="empty__title">No deliveries yet</div>
+      <p class="empty__body">Book your first fill-up and it'll show up here with the full receipt.</p>
+      <a class="btn btn--primary" href="/app/book.html" style="margin-top:22px">Book a fill-up</a>
+    </div>
+  </main>
+
+  <footer class="band"></footer>
+</div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+const MONTHS = ['January','February','March','April','May','June','July','August',
+  'September','October','November','December'];
+const PAST_LIMIT = 50;     // the most the endpoint returns
+
+/** What the money corner says. Only a settled order has a total. */
+function amountFor(o) {
+  if (o.status === 'delivered') return o.charges.grand_total ?? 'Fuel not final yet';
+  if (o.status === 'cancelled') {
+    return o.charges.cancellation_fee ? `${o.charges.cancellation_fee} fee` : 'No fee';
+  }
+  return o.status === 'no_access' ? '' : o.window;
+}
+
+function row(o) {
+  const a = el('a', 'rowcard');
+  a.href = `/app/order.html?id=${encodeURIComponent(o.id)}`;
+
+  const main = el('div', 'rowcard__main');
+  const title = el('div', 'rowcard__title');
+  title.append(
+    el('span', null, o.date_label),
+    el('span', `chip chip--status chip--${o.status === 'en_route' ? 'enroute' : o.status}`, o.status_label)
+  );
+  const foot = el('div', 'rowcard__foot');
+  foot.append(
+    el('span', null, `${o.vehicles.length} vehicle${o.vehicles.length === 1 ? '' : 's'}`),
+    el('span', null, amountFor(o))
+  );
+  main.append(title, el('div', 'rowcard__sub', o.location.label), foot);
+  a.append(main, el('span', 'rowcard__chevron', '›'));
+  return a;
+}
+
+async function load() {
+  $('error').hidden = true;
+  $('loading').hidden = false;
+
+  let upcoming, past;
+  try {
+    const [u, p] = await Promise.all([
+      fetch('/api/account/orders?scope=upcoming&limit=50'),
+      fetch(`/api/account/orders?scope=past&limit=${PAST_LIMIT}`),
+    ]);
+    if (u.status === 401 || p.status === 401) { location.replace('/app/'); return; }
+    if (!u.ok || !p.ok) throw new Error();
+    upcoming = (await u.json()).orders;
+    past = (await p.json()).orders;
+  } catch {
+    $('loading').hidden = true;
+    $('error').hidden = false;
+    return;
+  }
+  $('loading').hidden = true;
+
+  $('upcoming').hidden = !upcoming.length;
+  $('upcoming-rows').replaceChildren(...upcoming.map(row));
+
+  const host = $('past');
+  host.replaceChildren();
+  let month = null;
+  for (const o of past) {
+    const key = o.delivery_date.slice(0, 7);
+    if (key !== month) {
+      month = key;
+      const [y, m] = key.split('-').map(Number);
+      host.append(el('h2', 'label label--ink month', `${MONTHS[m - 1]} ${y}`));
+    }
+    host.append(row(o));
+  }
+  host.hidden = !past.length;
+
+  $('empty').hidden = Boolean(upcoming.length || past.length);
+  $('none-past').hidden = !(upcoming.length && !past.length);
+  $('capped').hidden = past.length < PAST_LIMIT;
+  $('capped').textContent = `Showing your ${PAST_LIMIT} most recent deliveries.`;
+}
+
+$('retry').addEventListener('click', load);
+await load();
+</script>
+</body>
+</html>
