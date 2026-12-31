@@ -135,8 +135,10 @@ export function timeline(order, today) {
  * and no tip had nothing to pay. A refund of $0.00 would hide that there is
  * still a balance, so what is owed is its own figure.
  *
- * "Refunded" is only said once refund_status says it was issued.
+ * What is said about the refund is what refund_status says happened to it.
  */
+const REFUND_LABELS = { issued: 'Refunded', failed: 'Refund delayed' };
+
 function moneyView(order, { fee_cents: fee, refund_cents: refund, owed_cents: owed, refund_status: status }) {
   // Whatever the fee does not explain is tip that was kept.
   const keptTip = order.booking_total_cents - fee - (refund - owed);
@@ -149,8 +151,10 @@ function moneyView(order, { fee_cents: fee, refund_cents: refund, owed_cents: ow
 
   let outcome = { label: 'Refund', amount: 'None' };
   if (owed > 0) outcome = { label: 'Balance due', amount: centsToUsd(owed) };
+  // Cancelled before anything was charged, so there is nothing to return.
+  else if (refund > 0 && status === 'not_applicable') outcome = { label: 'Nothing was charged', amount: 'None' };
   else if (refund > 0) {
-    outcome = { label: status === 'issued' ? 'Refunded' : 'Refund due', amount: centsToUsd(refund) };
+    outcome = { label: REFUND_LABELS[status] ?? 'Refund due', amount: centsToUsd(refund) };
   }
 
   return {
@@ -243,6 +247,8 @@ function cancelledView(order, settings, today) {
         fee_cents: fee,
         tip_refunded: fee === 0 || asBool(settings.cancellation_refunds_tip),
       });
+  // Whatever the amounts came from, what became of them is recorded.
+  amounts.refund_status = order.refund_status ?? amounts.refund_status;
   return { at: stampLabel(order.cancelled_at, today), ...moneyView(order, amounts) };
 }
 
@@ -322,17 +328,34 @@ export function breakEven(monthlyCents, perVisitCents, visitsIncluded) {
 
 /* ------------------------------------------------------- the whole order -- */
 
+const NOT_PAID = ['failed', 'requires_action'];
+const PAID = ['paid', 'partially_refunded'];
+
 /**
  * How the fuel was settled. `settlement_method` says how it is meant to be
- * paid; only a payment intent on the row says a card was charged.
+ * paid and `fuel_payment_status` whether it was. A payment intent on the row
+ * says neither: a declined charge has one too.
  */
 function settlementNote(order) {
   switch (order.settlement_method) {
-    case 'card': return order.stripe_fuel_pi ? 'Fuel paid by card.' : 'Fuel: card. Charge pending.';
+    case 'card':
+      if (PAID.includes(order.fuel_payment_status)) return 'Fuel paid by card.';
+      if (order.fuel_payment_status === 'refunded') return 'Fuel refunded to your card.';
+      if (order.fuel_payment_status === 'settled_outside') return null;
+      if (NOT_PAID.includes(order.fuel_payment_status)) {
+        return 'Your card payment for fuel did not go through. Please check your card or call us.';
+      }
+      return 'Fuel: card. Charge pending.';
     case 'cash':
     case 'mixed': return 'Fuel: cash at delivery.';
     default: return null;
   }
+}
+
+function bookingTitle(order) {
+  if ([...PAID, 'refunded'].includes(order.booking_payment_status)) return 'Charged at booking';
+  if (NOT_PAID.includes(order.booking_payment_status)) return 'Booking payment did not go through';
+  return 'Booking charges';
 }
 
 export async function orderView(db, order, settings, now = new Date()) {
@@ -462,7 +485,7 @@ export async function orderView(db, order, settings, now = new Date()) {
     other_photos: photoRows.filter((p) => p.order_vehicle_id === null).map(photoView),
     charges: {
       booking: {
-        title: order.stripe_booking_pi ? 'Charged at booking' : 'Booking charges',
+        title: bookingTitle(order),
         lines: booked.now,
         total: booked.now_total,
       },

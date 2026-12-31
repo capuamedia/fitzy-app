@@ -1,0 +1,59 @@
+/* ==========================================================================
+   Fitzy — system states
+   --------------------------------------------------------------------------
+   Page not found, no connection, and something went wrong. Load after
+   fitzy.css and app.css; pair with states.js, or copy the markup:
+
+     <div class="state" role="alert">
+       <div class="state__mark" aria-hidden="true">!</div>
+       <h1 class="state__title">You're offline</h1>
+       <p class="state__body">…</p>
+       <button class="btn btn--primary state__action" type="button">Try again</button>
+     </div>
+
+   One action per state. Someone reading one of these is already stuck, and
+   a choice of three buttons is another thing to work out.
+   ========================================================================== */
+
+.state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  padding: 44px 0 12px;
+}
+
+/* Navy, not amber: the amber circle is the success mark. */
+.state__mark {
+  min-width: 72px;
+  height: 72px;
+  padding: 0 20px;
+  border-radius: var(--r-pill);
+  background: var(--navy);
+  color: var(--on-navy);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font: 800 32px 'Barlow Condensed', 'Barlow', sans-serif;
+  letter-spacing: 1px;
+}
+
+.state__title {
+  font: 800 26px 'Barlow Condensed', 'Barlow', sans-serif;
+  letter-spacing: 0.6px;
+  line-height: 1.1;
+  text-transform: uppercase;
+  color: var(--navy-ink);
+  margin-top: 20px;
+}
+
+.state__body {
+  font-size: 14.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  max-width: 300px;
+  margin-top: 8px;
+  text-wrap: pretty;
+}
+
+.state__action { margin-top: 24px; }
