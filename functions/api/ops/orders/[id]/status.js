@@ -70,7 +70,11 @@ export async function onRequestPost({ request, env, params }) {
     // claim a delivery happened at a time it was undone.
     const leaving = TIMESTAMP_COLUMN[order.status];
     if (leaving) sets.push(`${leaving} = NULL`);
-    sets.push(`cancelled_at = NULL`, `cancellation_reason = NULL`);
+    // The fee goes with the cancellation. Left behind, a later second
+    // cancellation would show the customer a fee from the first one.
+    sets.push(`cancelled_at = NULL`, `cancellation_reason = NULL`, `cancellation_fee_cents = 0`,
+              `cancellation_refund_cents = NULL`, `cancellation_owed_cents = NULL`,
+              `refund_status = NULL`);
     if (undoingSettlement) {
       sets.push('fuel_total_cents = NULL', 'settlement_method = NULL',
                 'fuel_rate_source_date = NULL');
@@ -89,8 +93,18 @@ export async function onRequestPost({ request, env, params }) {
     if (body.reason) { sets.push('cancellation_reason = ?'); binds.push(body.reason); }
   }
 
-  binds.push(params.id);
-  await env.DB.prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ?`).bind(...binds).run();
+  // Conditional on the status this request read. A customer can cancel
+  // from their phone between that read and this write; an unconditional
+  // UPDATE would put a cancelled order back on the road with the
+  // cancellation fee still on it.
+  binds.push(params.id, order.status);
+  const res = await env.DB
+    .prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ? AND status = ?`)
+    .bind(...binds)
+    .run();
+  if (!res.meta?.changes) {
+    return fail('This order just changed. Reload it and try again.', 409);
+  }
 
   return json({
     ok: true,

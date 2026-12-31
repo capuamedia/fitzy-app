@@ -19,6 +19,7 @@ import {
   windowsForDate, addDays,
 } from '../../_shared/booking.js';
 import { resolveSelection } from './quote.js';
+import { closeEndedMemberships } from '../../_shared/membership.js';
 
 const MAX_TIP_CENTS = 20000;
 
@@ -82,7 +83,10 @@ export async function onRequestPost({ request, env }) {
   /* --- the money, computed here and not trusted from the client ----- */
 
   const tipCents = Math.min(Math.max(0, Math.round(Number(body.tip_cents) || 0)), MAX_TIP_CENTS);
-  const membership = await activeMembership(env.DB, user.id);
+  // An ended membership has to stop covering visits here, not whenever the
+  // customer next happens to open the membership screen.
+  await closeEndedMemberships(env.DB, user.id);
+  const membership = await activeMembership(env.DB, user.id, date);
 
   const price = priceVisit({
     zone: picked.zone,
@@ -130,13 +134,29 @@ export async function onRequestPost({ request, env }) {
   const statements = [
     env.DB.prepare(
       `INSERT INTO orders (
-         id, user_id, location_id, zone_id, membership_id, status,
+         id, invoice_number, user_id, location_id, zone_id, membership_id, status,
          delivery_date, window_start, window_end,
          address_snapshot, gate_code_snapshot, parking_notes,
          fuel_rate_source_date,
          delivery_fee_cents, extra_vehicle_cents, motorhome_fee_cents,
          tip_cents, booking_total_cents
-       ) VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`
+       )
+       SELECT ?,
+              -- The next number in the FZ- series, taken inside the write.
+              -- Writes are serialised and the column is UNIQUE, so two
+              -- orders cannot share one.
+              (SELECT 'FZ-' || (COALESCE(MAX(CAST(SUBSTR(invoice_number, 4) AS INTEGER)), 30000) + 1)
+                 FROM orders WHERE invoice_number LIKE 'FZ-%'),
+              ?, ?, ?, ?, 'scheduled', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?
+        -- The two checks above this point were reads. These repeat them
+        -- inside the write, so two bookings racing for the last slot in a
+        -- window, or for a member's last covered visit, cannot both land.
+        WHERE (SELECT COUNT(*) FROM orders
+                WHERE delivery_date = ? AND window_start = ?
+                  AND status != 'cancelled') < ?
+          AND (? = 0 OR (SELECT COUNT(*) FROM orders
+                WHERE membership_id = ? AND status != 'cancelled'
+                  AND delivery_date >= ? AND delivery_date <= ?) < ?)`
     ).bind(
       orderId, user.id, loc.id, picked.zone.id,
       price.covered_by_plan ? membership.id : null,
@@ -146,7 +166,12 @@ export async function onRequestPost({ request, env }) {
       // ones; otherwise the address's standing notes come along.
       (String(body.notes ?? '').trim().slice(0, 400) || loc.parking_notes) ?? null,
       price.delivery_fee_cents, price.extra_vehicle_cents,
-      price.motorhome_fee_cents, price.tip_cents, price.booking_total_cents
+      price.motorhome_fee_cents, price.tip_cents, price.booking_total_cents,
+      date, slot.start, Number(settings.slots_per_window ?? 6),
+      price.covered_by_plan ? 1 : 0,
+      membership?.id ?? null,
+      membership?.counted_from ?? '', membership?.counted_to ?? '',
+      membership?.visits_included ?? 0
     ),
   ];
 
@@ -160,7 +185,9 @@ export async function onRequestPost({ request, env }) {
         `INSERT INTO order_vehicles (
            order_id, vehicle_id, vehicle_snapshot, fuel_grade,
            quoted_price_mills, billed_price_mills, is_extra_vehicle, is_motorhome
-         ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`
+         )
+         SELECT ?, ?, ?, ?, ?, NULL, ?, ?
+          WHERE EXISTS (SELECT 1 FROM orders WHERE id = ?)`
       ).bind(
         orderId, v.id,
         JSON.stringify({
@@ -174,12 +201,25 @@ export async function onRequestPost({ request, env }) {
         // is what actually charges.
         rates.quoted[v.fuel_grade]?.mills ?? 0,
         isExtra ? 1 : 0,
-        isMotorhome ? 1 : 0
+        isMotorhome ? 1 : 0,
+        orderId
       )
     );
   }
 
-  await env.DB.batch(statements);
+  const written = await env.DB.batch(statements);
+  if (!written[0]?.meta?.changes) {
+    // Someone else took the slot or the visit between the checks and the
+    // write. Nothing was written; send the customer back to look again.
+    const fresh = await windowsForDate(env.DB, date, settings);
+    const stillOpen = fresh.windows?.find((w) => w.start === start)?.available;
+    return fail(
+      stillOpen
+        ? 'The price changed while you were booking. Please check it and try again.'
+        : 'That window just filled up. Please pick another.',
+      409
+    );
+  }
 
   return json({
     ok: true,

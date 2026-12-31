@@ -655,7 +655,9 @@ async function confirmBooking() {
     }
     if (!res.ok) { err(data.error || 'Could not place that booking.'); return; }
 
-    location.href = `/app/order.html?id=${data.order_id}&new=1`;
+    // replace, not href: Back from the confirmation must not land on a
+    // restored copy of this page with a live Confirm button.
+    location.replace(`/app/order.html?id=${data.order_id}&new=1`);
   } catch {
     err('Network problem — the booking was not placed.');
   } finally {

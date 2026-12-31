@@ -14,6 +14,7 @@ import { json, fail, currentUser, getSettings, serviceDate, centsToUsd } from '.
 import {
   SETTING_KEYS, priceVisit, ratesFor, chargeLines, activeMembership, addDays,
 } from '../../_shared/booking.js';
+import { closeEndedMemberships } from '../../_shared/membership.js';
 
 /**
  * Resolve what the client asked for into rows it actually owns.
@@ -85,7 +86,8 @@ export async function onRequestPost({ request, env }) {
     ? body.delivery_date
     : today;
 
-  const membership = await activeMembership(env.DB, user.id);
+  await closeEndedMemberships(env.DB, user.id);
+  const membership = await activeMembership(env.DB, user.id, deliveryDate);
 
   const price = priceVisit({
     zone: picked.zone,
