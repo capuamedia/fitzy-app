@@ -11,10 +11,11 @@
  * that is still right in either case.
  */
 
-import { listRefunds, retrieveSubscription, readSubscription } from './stripe.js';
+import { listRefunds, readIntent, retrieveSubscription, readSubscription } from './stripe.js';
 import {
-  CHARGES, paidStatements, unpaidStatements, refundListStatements, reviewStatement,
-  settleIfCancelled, endOrphanedSubscription, adoptCard, membershipStatus, cycleFrom,
+  CHARGE_KINDS, purseOf, intentStatements, refundListStatements, reviewStatement,
+  settleIfCancelled, endOrphanedSubscription, orphanEnded,
+  adoptCard, membershipStatus, cycleFrom,
 } from './payments.js';
 
 /** The events to subscribe the endpoint to. Listed in docs/payments.md. */
@@ -25,8 +26,6 @@ export const HANDLED_EVENTS = [
   'customer.subscription.updated', 'customer.subscription.deleted',
 ];
 
-const CHARGE_KINDS = ['booking', 'fuel', 'fuel_adjustment', 'cancellation_fee'];
-
 /** Our own charges carry these. A subscription's do not, and are handled as invoices. */
 function orderCharge(pi) {
   const { order_id: orderId, kind } = pi.metadata ?? {};
@@ -34,75 +33,51 @@ function orderCharge(pi) {
 }
 
 /**
- * The order and the ledger row a PaymentIntent event belongs to.
- *
- * The row that already names this intent, or else the latest one if it is
- * still waiting to learn its intent's id because a response was lost.
+ * The latest attempt that used a PaymentIntent. There always is one for a
+ * charge of ours: the id is written down before the charge is sent.
  */
-async function findCharge(db, pi) {
-  const o = orderCharge(pi);
-  if (!o) return null;
-  const order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(o.orderId).first();
-  const { results: rows } = await db
-    .prepare('SELECT * FROM payments WHERE order_id = ? AND kind = ? ORDER BY attempt DESC')
-    .bind(o.orderId, o.kind)
-    .all();
-  const latest = rows[0] ?? null;
-  const row = rows.find((r) => r.stripe_id === pi.id) ?? (latest && !latest.stripe_id ? latest : null);
-  const recorded = CHARGES[o.kind] ? order?.[CHARGES[o.kind].pi] : null;
-  return { ...o, order, row, latest, expected: !recorded || recorded === pi.id };
-}
+const latestAttempt = (db, intentId) => db
+  .prepare(
+    `SELECT * FROM payments WHERE stripe_id = ? AND kind IN (${CHARGE_KINDS.map(() => '?').join(',')})
+      ORDER BY rowid DESC LIMIT 1`
+  )
+  .bind(intentId, ...CHARGE_KINDS)
+  .first();
 
 async function chargeSucceeded(db, pi) {
-  const f = await findCharge(db, pi);
-  if (!f || f.row?.status === 'succeeded') return [];
-  const amount = pi.amount_received;
-  const flag = (reason, expected) => reviewStatement(db, {
-    reason, orderId: f.orderId, stripeId: pi.id, expected, actual: amount,
-  });
-
-  if (!f.order || !f.row || !f.expected) return [flag('unexpected_payment', f.row?.amount_cents ?? null)];
-  if (amount !== f.row.amount_cents) return [flag('amount_mismatch', f.row.amount_cents)];
-
-  // The charge we sent, but the order asks for something else by now. The
-  // ledger records the money; paidStatements leaves the order unpaid.
-  const total = CHARGES[f.kind] ? f.order[CHARGES[f.kind].total] : amount;
-  return [
-    ...paidStatements(db, f.kind, f.orderId, f.row.id, pi.id, amount),
-    ...(total === amount ? [] : [flag('amount_mismatch', total)]),
-  ];
+  const o = orderCharge(pi);
+  if (!o) return [];
+  const row = await latestAttempt(db, pi.id);
+  const flag = (reason) => [reviewStatement(db, {
+    reason, orderId: o.orderId, stripeId: pi.id, expected: row?.amount_cents ?? null, actual: pi.amount_received,
+  })];
+  if (!row || row.order_id !== o.orderId) return flag('unexpected_payment');
+  if (row.status === 'succeeded') return [];
+  if (pi.amount_received !== row.amount_cents) return flag('amount_mismatch');
+  return intentStatements(db, row.order_id, row, { ...pi, status: 'succeeded' });
 }
 
-async function chargeNotPaid(db, pi, status, code) {
-  const f = await findCharge(db, pi);
-  // Old news about an earlier try, or a request whose own answer is on its
-  // way, must not overwrite what is known.
-  if (!f?.order || !f.row || !f.expected || f.row.id !== f.latest.id
-      || f.row.status === 'pending' || f.row.status === 'succeeded') return [];
-  return unpaidStatements(db, f.kind, f.orderId, f.row.id, pi.id, status, code);
+/**
+ * A decline, or a bank asking for approval. An attempt can reuse the last
+ * one's PaymentIntent, so this may be old news about that one. It is only a
+ * reason to ask where the payment stands now.
+ */
+async function chargeNotPaid(db, pi, env) {
+  const row = orderCharge(pi) && await latestAttempt(db, pi.id);
+  // One still being sent will have its own answer in a moment.
+  if (!row || !['unknown', 'requires_action'].includes(row.status)) return [];
+  const now = await readIntent(env, pi.id);
+  if (!now.ok) throw new Error(`could not read payment: ${now.error}`);
+  return intentStatements(db, row.order_id, row, now.intent);
 }
 
 /** Take the refunds on a charge from Stripe's list, not from the event. */
-async function syncRefunds(db, env, paymentIntentId) {
-  if (!paymentIntentId) return [];
-  const order = await db
-    .prepare('SELECT id, stripe_booking_pi, stripe_fuel_pi FROM orders WHERE stripe_booking_pi = ? OR stripe_fuel_pi = ?')
-    .bind(paymentIntentId, paymentIntentId)
-    .first();
-  if (!order) {
-    // A refund, made by hand, of a charge the order keeps no total for.
-    const row = await db
-      .prepare("SELECT * FROM payments WHERE stripe_id = ? AND kind IN ('fuel_adjustment','cancellation_fee')")
-      .bind(paymentIntentId)
-      .first();
-    return row
-      ? [reviewStatement(db, { reason: 'refund_by_hand', orderId: row.order_id, stripeId: paymentIntentId, expected: row.amount_cents })]
-      : [];
-  }
-  const list = await listRefunds(env, paymentIntentId);
+async function syncRefunds(db, env, intentId) {
+  const row = intentId && await latestAttempt(db, intentId);
+  if (!row) return [];
+  const list = await listRefunds(env, intentId);
   if (!list.ok) throw new Error(`could not read refunds: ${list.error}`);
-  const kind = order.stripe_booking_pi === paymentIntentId ? 'booking' : 'fuel';
-  return refundListStatements(db, kind, order.id, list.refunds);
+  return refundListStatements(db, row.order_id, purseOf(row.kind), intentId, list.refunds);
 }
 
 function invoiceSubscription(invoice) {
@@ -146,14 +121,8 @@ const isoFrom = (seconds) => new Date(seconds * 1000).toISOString().slice(0, 19)
 const handlers = {
   'payment_intent.succeeded': chargeSucceeded,
 
-  'payment_intent.payment_failed': (db, pi) => {
-    const e = pi.last_payment_error ?? {};
-    return chargeNotPaid(db, pi, 'failed', e.decline_code === 'authentication_required'
-      ? 'authentication_required' : (e.code ?? 'card_declined'));
-  },
-
-  'payment_intent.requires_action': (db, pi) =>
-    chargeNotPaid(db, pi, 'requires_action', 'authentication_required'),
+  'payment_intent.payment_failed': chargeNotPaid,
+  'payment_intent.requires_action': chargeNotPaid,
 
   // Includes refunds made by hand in the Stripe dashboard.
   'charge.refunded': (db, ch, env) => syncRefunds(db, env, ch.payment_intent),
@@ -187,9 +156,18 @@ const handlers = {
   // The one event that moves a membership into its next cycle. Doing it on
   // subscription.updated would hand out fresh visits before the renewal
   // had been paid for.
-  'invoice.paid': (db, invoice) => {
+  'invoice.paid': async (db, invoice) => {
     const sub = invoiceSubscription(invoice);
     if (!sub) return [];
+    const ours = await db.prepare(`SELECT id FROM memberships WHERE ${MATCH}`).bind(sub.id, sub.membershipId).first();
+    if (!ours) {
+      // Somebody is being billed for a membership we do not have, or for a
+      // second subscription to one that we do.
+      return [reviewStatement(db, {
+        reason: 'unexpected_subscription', membershipId: sub.membershipId, stripeId: sub.id,
+        actual: invoice.amount_paid, reopen: true,
+      })];
+    }
     const out = [
       invoiceLedger(db, invoice, sub, 'succeeded', invoice.amount_paid),
       // Settles a join whose response was lost.
@@ -253,7 +231,8 @@ const handlers = {
       `UPDATE memberships
           SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, ?), stripe_subscription_id = ?
         WHERE ${MATCH}`
-    ).bind(isoFrom(sub.ended_at ?? Math.floor(Date.now() / 1000)), sub.id, sub.id, sub.membership_id)];
+    ).bind(isoFrom(sub.ended_at ?? Math.floor(Date.now() / 1000)), sub.id, sub.id, sub.membership_id),
+    orphanEnded(db, sub.id)];
   },
 };
 

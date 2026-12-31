@@ -14,43 +14,38 @@ are fine on a non-production database.
 
 ## Why not
 
-Two independent review rounds have been run. The first found eleven defects, all since
-fixed. The second, against the fixed code, reproduced these. Each one needs a fix and a
-regression test before any live key:
+Three rounds of fixes, two independent reviews. The second review's nine
+findings are fixed on `lane3`, each with a regression test (`R1` to `R9` in
+`tests/payments.test.mjs`) and a randomized test that goes looking for more
+(`tests/payments-fuzz.test.mjs`). **No independent review has seen those fixes**,
+nothing has been run against real Stripe, and nothing calls `reconcilePending`,
+which has to run on a schedule.
 
-1. **One payment counted twice, then refunded in full.** A fuel charge is declined, the
-   card is replaced, ops retries, and the success webhook arrives before our own
-   response. Two ledger rows both claim the same intent, the ledger says double was
-   collected, and the documented next step refunds the whole legitimate charge.
-2. **An error on a retry is read as proof the original failed.** A charge lands but the
-   response is lost; the retry gets a 401 (for example mid key rotation); the row is
-   marked failed and the next attempt uses a new idempotency key. Result: a double
-   charge, a double refund, or two live subscriptions, one of them invisible.
-3. **A second charge marked paid by an old, refunded intent** after a card → cash →
-   card correction.
-4. **Money due back that can never be refunded** after more than one gallons
-   correction, because all refunds go against one intent and the cap mixes per-order
-   and per-intent totals.
-5. **Refunds made by hand in the Stripe dashboard are ignored** in the arithmetic, so
-   the app over-refunds fuel or under-refunds a cancellation.
-6. **"One refund per order" is not enforced** under a specific interleaving of a late
-   cancel and a success webhook.
-7. **Dead ends ops cannot see**: a lost membership join, a lost booking charge on a
-   live order, a lost late fee, and a refund Stripe refuses outright leave no row in
-   any review list.
-8. **An orphaned subscription** when a membership is cancelled mid-join and the
-   follow-up read of Stripe fails.
-9. **Wrong customer wording** in two partial-payment states.
+What each one was, and what stops it now:
 
-`docs/payments.md` (the call-site contract) also needs correcting before anyone wires
-from it: `needs_reconciling`, `amount_changed`, `outcome_unknown` and several other
-results have no stated next step, and `abandonBooking` must be limited to unpaid
-bookings or it becomes a way round the late-cancellation fee.
+1. **One payment counted twice, then refunded.** The PaymentIntent id is written
+   down before it is charged, news of it goes to the latest attempt only, and a
+   unique index allows one collected row per payment.
+2. **An error on a retry read as proof of failure.** Only what Stripe says about
+   the payment, refund or subscription itself closes an attempt.
+3. **An old, refunded payment marking a new charge paid.** The order's intent
+   pointer is no longer used to decide anything.
+4. **Refunds that could never be made.** Taken from every charge with something
+   left, each up to its own amount. What cannot be returned is listed.
+5. **Refunds made by hand ignored.** Recorded as ledger rows and counted.
+6. **Two at once.** A charge or refund is claimed only if nothing has happened to
+   that money since it was worked out.
+7. **Dead ends.** `paymentsNeedingAttention` and `reconcilePending`.
+8. **Orphaned subscriptions.** Noted before anything is asked of Stripe, and
+   ended by the job.
+9. **Wording.** The receipt says how much was paid and how much was not.
 
 ## Before keys go in
 
-- Findings 1–6 fixed with regression tests; 7 and 8 given a recovery path and an ops
-  view; the docs corrected; a third independent review clean.
+- Migration `0007` applied, **before** the code that reads it is deployed.
+- A third independent review clean.
+- `reconcilePending` running on a schedule, and `paymentsNeedingAttention` on the
+  ops dashboard.
 - The calls wired, with the settlement guards in `delivery.js` and `status.js` inside
   the `UPDATE` conditions.
 - The Stripe test-mode checklist in `docs/payments.md` completed against real Stripe
