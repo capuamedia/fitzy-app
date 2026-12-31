@@ -1,0 +1,702 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0C1626">
+<title>Your delivery · Fitzy</title>
+<link rel="icon" href="/assets/icons/icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="/assets/icons/icon-16.png" sizes="16x16" type="image/png">
+<link rel="apple-touch-icon" href="/assets/icons/icon-apple-180.png">
+<link rel="manifest" href="/app.webmanifest" crossorigin="use-credentials">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700;800&family=Barlow+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/assets/fitzy.css">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/order.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hdr">
+    <a class="hdr__back" href="/app/home.html" aria-label="Back" id="back" style="color:#fff;text-decoration:none" hidden>←</a>
+    <img class="hdr__logo" src="/assets/fitzy-badge.png" alt="Fitzy Mobile Fueling">
+  </header>
+
+  <main class="app__body">
+    <div class="toast toast--top" id="toast" role="status" hidden></div>
+    <div class="warn" id="stale" role="alert" hidden></div>
+    <div class="view" id="view" aria-busy="true">
+      <span class="skeleton skeleton--card"></span>
+      <span class="skeleton skeleton--card"></span>
+      <span class="skeleton skeleton--card"></span>
+    </div>
+  </main>
+
+  <footer class="band"></footer>
+</div>
+
+<dialog class="viewer" id="viewer" aria-label="Pump meter photo">
+  <img id="viewer-img" alt="">
+  <div class="viewer__bar">
+    <span id="viewer-cap"></span>
+    <button class="viewer__close" type="button" id="viewer-close">Close</button>
+  </div>
+</dialog>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+
+const query = new URLSearchParams(location.search);
+const orderId = query.get('id');
+const api = `/api/account/orders/${encodeURIComponent(orderId ?? '')}`;
+
+let order = null;
+let busy = false;        // a cancel is in flight
+let heads = null;        // a line above the terms when they moved under the customer
+let shown = null;        // which view is on screen, to know when to move focus
+
+/* --- small pieces ----------------------------------------------------------- */
+
+const label = (text) => el('div', 'label label--ink', text);
+
+function card(...children) {
+  const c = el('section', 'card');
+  c.append(...children);
+  return c;
+}
+
+function line(left, right, { note, cls } = {}) {
+  const row = el('div', `line${cls ? ` ${cls}` : ''}`);
+  const l = el('span', null, left);
+  if (note) l.append(el('small', null, note));
+  row.append(l, el('span', null, right));
+  return row;
+}
+
+function warn(title, text, cls = '') {
+  const w = el('div', `warn ${cls}`.trim());
+  w.append(el('span', 'warn__title', title), document.createTextNode(text));
+  return w;
+}
+
+function linkButton(text, href, kind = 'primary') {
+  const a = el('a', `btn btn--${kind}`, text);
+  a.href = href;
+  return a;
+}
+
+function heading(text, cls = 'page-title') {
+  const h = el('h1', cls, text);
+  h.tabIndex = -1;
+  return h;
+}
+
+const phoneLabel = (e164) => {
+  const m = /^\+1(\d{3})(\d{3})(\d{4})$/.exec(e164 ?? '');
+  // Non-breaking space and hyphen, so the number never wraps in half.
+  return m ? `(${m[1]})\u00a0${m[2]}\u2011${m[3]}` : e164;
+};
+
+function contactLink(text) {
+  const a = el('a', 'textlink', `${text} ${phoneLabel(order.support_phone)}`);
+  a.href = `sms:${order.support_phone}`;
+  return a;
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/* --- blocks shared between states -------------------------------------------- */
+
+function whenCard(title) {
+  return card(
+    label(title),
+    el('div', 'when__date', order.date_label),
+    el('div', 'when__time', order.window)
+  );
+}
+
+function whereCard() {
+  const a = order.address;
+  const value = el('div', 'fact__value');
+  for (const l of a.lines) value.append(el('div', null, l));
+  const extra = [a.gate_code && `Gate code ${a.gate_code}`, a.notes].filter(Boolean).join(' · ');
+  if (extra) value.append(el('small', null, extra));
+  return card(label(a.label ? `Where · ${a.label}` : 'Where'), value);
+}
+
+function vehiclesCard() {
+  const c = el('section', 'card card--flush');
+  const head = el('div', 'card__row');
+  head.append(label(plural(order.vehicles.length, 'vehicle')));
+  c.append(head);
+  for (const v of order.vehicles) {
+    const row = el('div', 'card__row split');
+    const main = el('div', 'split__main', v.display);
+    if (v.plate) main.append(el('small', null, v.plate));
+    row.append(main, el('span', 'chip', v.grade_label));
+    c.append(row);
+  }
+  return c;
+}
+
+function timelineCard() {
+  const list = el('ol', 'timeline');
+  for (const s of order.timeline) {
+    const li = el('li', `timeline__step is-${s.state}`);
+    if (s.state === 'current') li.setAttribute('aria-current', 'step');
+    li.append(el('div', 'timeline__label', s.label));
+    if (s.state !== 'upcoming') {
+      li.append(el('div', 'timeline__note', [s.at, s.note].filter(Boolean).join(' · ')));
+    }
+    list.append(li);
+  }
+  return card(list);
+}
+
+/* Money moves twice, so the two halves never run together. The fuel half
+   carries the booking-day rate as a reference and never an amount. */
+function chargesCard() {
+  const c = el('section', 'charges');
+
+  const now = el('div', 'charges__now');
+  const head = el('div', 'charges__head');
+  head.append(label('Charged at booking'));
+  now.append(head);
+  for (const l of order.charges.booking.lines) {
+    now.append(line(l.label, l.amount, { note: l.note, cls: l.zero ? 'line--muted' : '' }));
+  }
+  now.append(line('Booking total', order.charges.booking.total, { cls: 'line--total' }));
+
+  const f = order.charges.fuel;
+  const later = el('div', 'charges__later');
+  const lhead = el('div', 'charges__head');
+  lhead.append(label('Fuel, charged after delivery'));
+  if (f.state === 'pending') lhead.append(el('span', 'charge-tag charge-tag--later', 'Later'));
+  later.append(lhead, line('Fuel', f.amount));
+
+  if (f.state === 'pending') {
+    // One row per grade, not per car: two cars on 87 were quoted one rate.
+    const rates = new Map(order.vehicles.map((v) => [v.grade_label, v.quoted_rate]));
+    for (const [grade, rate] of rates) {
+      const row = line(grade, rate ? `${rate}/gal` : 'No rate yet',
+        { note: rate ? 'Quoted when you booked' : null, cls: 'line--rate' });
+      later.append(row);
+    }
+  } else if (f.note) {
+    later.append(el('p', 'help', f.note));
+  }
+  c.append(now, later);
+  return c;
+}
+
+const fuelWarn = () => warn(order.charges.fuel.title, order.charges.fuel.note);
+
+const doorWarn = () => warn(
+  'Leave the fuel door unlocked',
+  "On most cars the release is inside the cabin. If it's locked when we arrive, we can't fill "
+  + 'that vehicle. Park where we can reach the fuel door.'
+);
+
+function pitchCard() {
+  const p = order.membership_pitch;
+  if (!p) return null;
+  const body = el('div', 'fact__value',
+    `${p.plan_name} is ${p.monthly} a month in ${p.zone_name} for ${p.visits_included} visits. `
+    + `It would have covered the ${p.would_save} delivery fee on this one.`);
+  if (p.break_even_note) body.append(el('small', null, p.break_even_note));
+  const a = el('a', 'textlink', 'See membership plans ›');
+  a.href = '/app/membership.html';
+  a.style.cssText = 'display:inline-block;margin-top:12px;text-decoration:none';
+  return card(label('Fill up often?'), body, a);
+}
+
+/* --- just booked -------------------------------------------------------------- */
+
+function viewNew() {
+  const done = el('div', 'done');
+  const mark = el('div', 'done__mark');
+  const drop = el('img', 'done__drop');
+  drop.src = '/assets/droplet.png';
+  drop.alt = '';
+  mark.append(drop);
+  done.append(mark, heading("You're on the schedule", 'done__title'),
+    el('p', 'done__body', `${order.date_label}, ${order.window}. That's everything we need from you for now.`));
+  if (order.invoice_number) done.append(el('div', 'label', `Order ${order.invoice_number}`));
+
+  const steps = el('ol', 'nextsteps');
+  for (const t of [
+    order.status === 'confirmed' ? 'Your window is confirmed.' : 'We confirm your window. Until then your order shows as Pending.',
+    'We come to you inside that window and fill up.',
+    'We charge for fuel after the fill, and your receipt shows the gallons and the rate.',
+  ]) steps.append(el('li', null, t));
+  const next = card(label('What happens next'), steps);
+  steps.style.marginTop = '14px';
+
+  const c = order.cancellation;
+  const policy = warn('Change of plans?', c.inside_cutoff
+    ? `Free cancellation ended at ${c.cutoff_label}. Cancelling now has a ${c.fee} fee.`
+    : `Cancel free until ${c.cutoff_label}. After that there's a ${c.late_fee} fee.`);
+
+  return [
+    done,
+    doorWarn(),
+    next,
+    whereCard(),
+    vehiclesCard(),
+    chargesCard(),
+    fuelWarn(),
+    policy,
+    linkButton('Track my order', `/app/order.html?id=${encodeURIComponent(order.id)}`),
+    linkButton('Back to home', '/app/home.html', 'secondary'),
+    pitchCard(),
+  ];
+}
+
+/* --- pending, confirmed, on the way -------------------------------------------- */
+
+const LIVE_COPY = {
+  scheduled: "We've got your request and will confirm it soon.",
+  confirmed: "Your window is confirmed. We'll see you then.",
+  en_route: "We're on the way and will arrive in your window.",
+};
+
+function statusBar(sub) {
+  const bar = el('div', 'statusbar');
+  bar.append(heading(order.status_label, 'statusbar__word'), el('div', 'statusbar__sub', sub));
+  return bar;
+}
+
+function viewLive() {
+  const out = [
+    statusBar(LIVE_COPY[order.status]),
+    whenCard('Your window'),
+    timelineCard(),
+    doorWarn(),
+    vehiclesCard(),
+    whereCard(),
+    chargesCard(),
+    fuelWarn(),
+  ];
+
+  const c = order.cancellation;
+  if (c) {
+    const b = el('button', `btn ${c.fee_cents ? 'btn--danger-outline' : 'btn--secondary'}`, 'Cancel this order');
+    b.type = 'button';
+    b.addEventListener('click', openCancel);
+    out.push(b, el('p', `cancel-hint${c.fee_cents ? ' is-fee' : ''}`, c.fee_cents
+      ? `Cancelling now has a ${c.fee} fee.`
+      : c.inside_cutoff ? 'There is no cancellation fee.' : `Free to cancel until ${c.cutoff_label}.`));
+  } else if (order.support_phone) {
+    const row = el('div', 'actions');
+    row.append(contactLink('Need to make a change? Text us at'));
+    out.push(row);
+  }
+  return out;
+}
+
+/* --- delivered: the receipt ------------------------------------------------------ */
+
+function photoBlock(photos) {
+  const wrap = el('div', `proof${photos.length > 1 ? ' proof--pair' : ''}`);
+  for (const p of photos) {
+    const caption = [p.caption, p.at].filter(Boolean).join(' · ');
+    const b = el('button', 'proof__item');
+    b.type = 'button';
+    const img = el('img');
+    img.alt = `${p.caption}. Open full size.`;
+    // A phone may upload a format this browser cannot draw. Say so in place
+    // of a broken-image icon.
+    img.addEventListener('error', () => b.replaceWith(el('div', 'proof__none', "This meter photo can't be shown here.")));
+    img.src = p.url;
+    b.append(img, el('span', 'proof__cap', caption));
+    b.addEventListener('click', () => {
+      $('viewer-img').src = p.url;
+      $('viewer-img').alt = p.caption;
+      $('viewer-cap').textContent = caption;
+      $('viewer').showModal();
+    });
+    wrap.append(b);
+  }
+  return wrap;
+}
+
+function vehicleReceipt(v) {
+  const head = el('div', 'split');
+  const main = el('div', 'split__main', v.display);
+  if (v.plate) main.append(el('small', null, v.plate));
+  head.append(main, el('span', 'chip', v.grade_label));
+  const c = card(head);
+
+  if (!v.billed) return c;
+
+  const gal = el('div', 'gallons', v.billed.gallons);
+  gal.append(el('span', null, ' gal'));
+  const gl = label('Gallons delivered');
+  gl.style.marginTop = '16px';
+  const pl = label('Proof of gallons');
+  pl.style.marginTop = '16px';
+  c.append(gl, gal, pl);
+
+  if (v.photos.length) c.append(photoBlock(v.photos));
+  else {
+    const none = el('div', 'proof');
+    none.append(el('div', 'proof__none', order.other_photos.length
+      ? 'The meter photos for this delivery are below.'
+      : 'No meter photo for this fill.'));
+    c.append(none);
+  }
+
+  const sum = el('div', 'sum');
+  sum.append(line(`${v.billed.gallons} gal × ${v.billed.rate}/gal`, v.billed.line_total));
+  if (v.quoted_rate) {
+    sum.append(line('Quoted when you booked', `${v.quoted_rate}/gal`, { cls: 'line--rate line--muted' }));
+  }
+  sum.append(el('p', 'help', v.billed.rate_note));
+  c.append(sum);
+  return c;
+}
+
+function totalsCard() {
+  const ch = order.charges;
+  const c = card(label('Fuel, charged after delivery'));
+  if (ch.fuel.state === 'settled') {
+    for (const v of order.vehicles) if (v.billed) c.append(line(v.display, v.billed.line_total));
+  }
+  c.append(line('Fuel total', ch.fuel.amount, { cls: 'line--total' }));
+
+  const bl = label('Charged at booking');
+  bl.style.marginTop = '18px';
+  c.append(bl);
+  for (const l of ch.booking.lines) c.append(line(l.label, l.amount, { note: l.note, cls: l.zero ? 'line--muted' : '' }));
+  c.append(line('Booking total', ch.booking.total, { cls: 'line--total' }));
+
+  if (ch.grand_total) c.append(line('Total', ch.grand_total, { cls: 'line--grand' }));
+  if (ch.fuel.note) {
+    const p = el('p', 'help', ch.fuel.note);
+    p.style.marginTop = '8px';
+    c.append(p);
+  }
+  return c;
+}
+
+function viewDelivered() {
+  const out = [
+    statusBar(order.delivered_at ?? order.date_label),
+  ];
+  if (order.invoice_number) out.push(el('div', 'label', `Invoice ${order.invoice_number}`));
+  out.push(...order.vehicles.map(vehicleReceipt));
+  if (order.other_photos.length) {
+    out.push(card(label('Meter photos'), photoBlock(order.other_photos)));
+  }
+  out.push(totalsCard(), whereCard(), linkButton('Book again', '/app/book.html'));
+  if (order.support_phone) {
+    const row = el('div', 'actions');
+    row.append(contactLink('Something look wrong? Text us at'));
+    out.push(row);
+  }
+  out.push(pitchCard());
+  return out;
+}
+
+/* --- cancelled, could not access -------------------------------------------------- */
+
+function moneyLines(m) {
+  const out = m.lines.map((l) => line(l.label, l.amount));
+  out.push(m.owed_cents
+    ? line('You pay', m.owed, { cls: 'line--total' })
+    : line('Refund to you', m.refund, { cls: 'line--total' }));
+  return out;
+}
+
+function viewCancelled() {
+  const m = order.cancelled;
+  return [
+    statusBar('This delivery was cancelled. No fuel was delivered.'),
+    card(
+      label(m.fee_cents ? `${m.fee} cancellation fee` : 'No cancellation fee'),
+      ...moneyLines(m)
+    ),
+    whenCard('Was booked for'),
+    timelineCard(),
+    vehiclesCard(),
+    whereCard(),
+    linkButton('Book again', '/app/book.html'),
+  ];
+}
+
+function viewNoAccess() {
+  const out = [
+    statusBar("We came by but couldn't get to the vehicle or its fuel door. No fuel was delivered, so there's no fuel charge."),
+  ];
+  if (order.support_phone) {
+    const w = warn('Let\'s sort it out', 'Text us about this visit and what to do next. ');
+    const a = contactLink('Text');
+    a.style.cssText = 'display:block;margin-top:8px;text-decoration:none';
+    w.append(a);
+    out.push(w);
+  }
+  out.push(whenCard('Your window was'), timelineCard(), vehiclesCard(), whereCard(), chargesCard(),
+    linkButton('Book again', '/app/book.html'));
+  return out;
+}
+
+/* --- cancelling ---------------------------------------------------------------------
+   Its own view at #cancel so the phone's back button is a way out. This is
+   the confirmation; there is no second "are you sure" on top of it. */
+
+const REASONS = ['Plans changed', 'Booked the wrong time', "Don't need fuel anymore",
+  'Something went wrong with Fitzy', 'Other'];
+
+async function openCancel() {
+  // The terms on screen may be old. Ask again before showing a fee.
+  await load({ quiet: true });
+  if (order?.cancellation) location.hash = 'cancel';
+}
+
+const closeCancel = () => {
+  heads = null;
+  history.replaceState(null, '', location.pathname + location.search);
+  render();
+};
+
+function viewCancel() {
+  const c = order.cancellation;
+  const out = [heading('Cancel this delivery?')];
+
+  out.push(card(
+    el('div', 'when__date', order.date_label),
+    el('div', 'when__time', order.window),
+    el('div', 'fact__value', `${order.address.lines[0]} · ${plural(order.vehicles.length, 'vehicle')}`)
+  ));
+
+  if (heads) {
+    const h = el('div', 'warn warn--sm', heads);
+    h.setAttribute('role', 'alert');
+    out.push(h);
+  }
+
+  let outcome;
+  if (c.owed_cents) {
+    outcome = `The fee is more than you paid at booking, so ${c.owed} more would be charged.`;
+  } else if (c.refund_cents) {
+    outcome = c.fee_cents
+      ? `The fee comes out of what you paid at booking, and ${c.refund} goes back to you.`
+      : `${c.refund} goes back to you.`;
+  } else outcome = c.fee_cents ? 'The fee uses up what you paid at booking.' : 'You paid nothing at booking, so there is nothing to refund.';
+  if (order.is_member_visit) outcome += ' The visit goes back on your plan.';
+  out.push(warn(c.fee_cents ? `This has a ${c.fee} fee` : 'No cancellation fee', outcome, c.fee_cents ? 'warn--fee' : ''));
+  out.push(card(...moneyLines(c)));
+  out.push(el('p', 'help', `Free cancellation ${c.inside_cutoff ? 'ended' : 'ends'} at ${c.cutoff_label}.`));
+
+  const set = el('fieldset', 'reasons');
+  set.append(el('legend', 'label label--ink', 'Why are you cancelling? (optional)'));
+  const other = el('input', 'input');
+  other.placeholder = 'Tell us what happened';
+  other.setAttribute('aria-label', 'Tell us what happened');
+  other.maxLength = 200;
+  other.hidden = true;
+  for (const r of REASONS) {
+    const l = el('label', 'reason');
+    const i = el('input');
+    i.type = 'radio';
+    i.name = 'reason';
+    i.value = r;
+    i.checked = picked.reason === r;
+    i.addEventListener('change', () => { picked.reason = r; other.hidden = r !== 'Other'; });
+    l.append(i, el('span', null, r));
+    set.append(l);
+  }
+  other.hidden = picked.reason !== 'Other';
+  other.value = picked.other;
+  other.addEventListener('input', () => { picked.other = other.value; });
+  set.append(other);
+  out.push(set);
+
+  const error = el('div', 'warn warn--fee');
+  error.setAttribute('role', 'alert');
+  error.hidden = true;
+
+  const go = el('button', 'btn btn--danger', c.fee_cents ? `Cancel with ${c.fee} fee` : 'Cancel delivery');
+  go.type = 'button';
+  const keep = el('button', 'btn btn--secondary', 'Keep my delivery');
+  keep.type = 'button';
+  keep.addEventListener('click', closeCancel);
+  go.addEventListener('click', () => submitCancel(c, { go, keep, error }));
+  out.push(error, go, keep);
+  return out;
+}
+
+const picked = { reason: null, other: '' };
+
+async function submitCancel(terms, { go, keep, error }) {
+  if (busy) return;
+  busy = true;
+  const text = go.textContent;
+  go.disabled = keep.disabled = true;
+  go.textContent = 'Cancelling…';
+  error.hidden = true;
+
+  try {
+    const res = await fetch(`${api}/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        // The fee on this screen. If it is no longer the fee, the server
+        // refuses and sends the new terms back.
+        expect_fee_cents: terms.fee_cents,
+        reason: picked.reason === 'Other' ? picked.other || 'Other' : picked.reason,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    busy = false;
+
+    if (res.status === 401) { location.replace('/app/'); return; }
+    if (res.status === 409 && data.terms_changed) {
+      order.cancellation = data.cancellation;
+      heads = data.error;
+      render();
+      window.scrollTo({ top: 0 });
+      return;
+    }
+    if (res.ok || res.status === 409) {
+      // Cancelled, or it moved on without us (en route, already cancelled).
+      // Either way the order page is where the truth is.
+      closeCancel();
+      toast(res.ok
+        ? (data.cancellation.fee_cents ? `Delivery cancelled with a ${data.cancellation.fee} fee.` : 'Delivery cancelled. No fee.')
+        : data.error, !res.ok);
+      await load({ quiet: true });
+      window.scrollTo({ top: 0 });
+      return;
+    }
+    throw new Error(data.error);
+  } catch {
+    // The response can be lost after the server has acted, so do not claim
+    // that nothing happened. Look, then say.
+    busy = false;
+    const ok = await load({ quiet: true });
+    if (ok && order.status === 'cancelled') { closeCancel(); toast('Delivery cancelled.'); return; }
+    error.textContent = ok
+      ? "We couldn't cancel this delivery. It's still booked and there is no fee. Please try again."
+      : "We couldn't reach Fitzy, so we can't tell whether this was cancelled. Check your connection and try again.";
+    error.hidden = false;
+    go.disabled = keep.disabled = false;
+    go.textContent = text;
+  }
+}
+
+function toast(text, fail = false) {
+  const t = $('toast');
+  t.textContent = text;
+  t.classList.toggle('toast--fail', fail);
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { t.hidden = true; }, 7000);
+}
+
+/* --- which view -------------------------------------------------------------------- */
+
+function render() {
+  if (!order) return;
+  const cancelling = location.hash === '#cancel' && order.cancellation;
+  const isNew = query.get('new') === '1' && ['scheduled', 'confirmed'].includes(order.status);
+  const name = cancelling ? 'cancel' : isNew ? 'new' : order.status;
+
+  const nodes = cancelling ? viewCancel()
+    : isNew ? viewNew()
+    : order.is_live ? viewLive()
+    : { delivered: viewDelivered, cancelled: viewCancelled, no_access: viewNoAccess }[order.status]();
+
+  const view = $('view');
+  view.removeAttribute('aria-busy');
+  view.replaceChildren(...nodes.filter(Boolean));
+
+  // Nothing is behind a fresh confirmation: the booking flow is finished.
+  const back = $('back');
+  back.hidden = name === 'new';
+  back.href = order.is_live ? '/app/home.html' : '/app/orders.html';
+
+  if (shown !== null && shown !== name) {
+    view.querySelector('h1')?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0 });
+  }
+  shown = name;
+}
+
+function dead(title, text, retry) {
+  const box = el('div', 'empty');
+  box.append(heading(title, 'empty__title'), el('p', 'empty__body', text));
+  const view = $('view');
+  view.removeAttribute('aria-busy');
+  view.replaceChildren(box);
+  if (retry) {
+    const b = el('button', 'btn btn--primary', 'Try again');
+    b.type = 'button';
+    b.addEventListener('click', () => load());
+    view.append(b);
+  }
+  view.append(linkButton('Back to home', '/app/home.html', 'secondary'));
+}
+
+/* --- loading ------------------------------------------------------------------------- */
+
+/** True if a fresh copy arrived. `quiet` leaves drawing to the caller's view. */
+async function load({ quiet = false } = {}) {
+  let res;
+  try {
+    res = await fetch(api);
+    if (res.ok) order = (await res.json()).order;
+  } catch { res = null; }
+
+  if (res?.status === 401) { location.replace('/app/'); return false; }
+  if (res?.status === 404) {
+    order = null;
+    dead("We can't find that delivery", 'It may be on a different account.', false);
+    return false;
+  }
+  if (!res?.ok) {
+    if (order) {
+      // Keep the last known status up. An empty page here reads as "my
+      // order is gone".
+      const s = $('stale');
+      s.textContent = "We can't refresh your order right now. This is what we last had.";
+      s.hidden = false;
+    } else dead("We can't load this delivery right now", 'Your order is safe. Please try again.', true);
+    return false;
+  }
+
+  $('stale').hidden = true;
+  // Redrawing the cancel form would wipe the button being used.
+  if (!quiet || location.hash !== '#cancel') render();
+  return true;
+}
+
+$('back').addEventListener('click', (e) => {
+  if (location.hash !== '#cancel') return;
+  e.preventDefault();
+  if (!busy) closeCancel();
+});
+window.addEventListener('hashchange', () => { if (!busy) { heads = null; render(); } });
+
+$('viewer-close').addEventListener('click', () => $('viewer').close());
+
+// Status changes while the page sits open on a kitchen counter.
+const refresh = () => {
+  if (order?.is_live && !busy && !document.hidden && location.hash !== '#cancel') load({ quiet: true });
+};
+setInterval(refresh, 60000);
+document.addEventListener('visibilitychange', refresh);
+
+if (orderId) await load();
+else dead("We can't find that delivery", 'The link is missing its order.', false);
+</script>
+</body>
+</html>
