@@ -14,9 +14,38 @@
  */
 
 import {
-  serviceDate, centsToUsd, newId, getSettings, asInt,
+  json, serviceDate, centsToUsd, newId, getSettings, asInt,
 } from './lib.js';
 import { addDays, activeMembership } from './booking.js';
+
+/* ------------------------------------------------------------ requests -- */
+
+/**
+ * The JSON object a request carries, or null for anything else. `null`,
+ * `[]` and `3` are all valid JSON, so parsing without an error is not enough
+ * to start reading fields off the result.
+ */
+export async function readObject(request) {
+  try {
+    const body = await request.json();
+    return body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  } catch { return null; }
+}
+
+export const readablePhone = (e164) => {
+  const d = String(e164 ?? '').replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
+  return d.length === 10 ? `(${d.slice(0, 3)}) ${d.slice(3, 6)}-${d.slice(6)}` : e164;
+};
+
+/** The number to call, for screens that have to say "call us". */
+export async function supportPhone(db) {
+  const { support_phone: tel } = await getSettings(db, ['support_phone']);
+  return tel ? { tel, display: readablePhone(tel) } : null;
+}
+
+/** A refusal from one of the billing seams, as a response. */
+export const refuse = ({ error, status, support_phone: phone }) =>
+  json(phone ? { error, support_phone: phone } : { error }, status);
 
 /* -------------------------------------------------------- the calendar -- */
 
@@ -235,11 +264,15 @@ export async function membershipOffers(db, location, today = serviceDate()) {
 
   return plans.map((p) => {
     const priceCents = p.price_cents ?? location.monthly_price_cents;
-    const even = breakEven({
-      priceCents,
-      perVisitCents: location.per_visit_cents,
-      visitsIncluded: p.visits_included,
-    });
+    // Standard only. Against paying per visit VIP looks like a saving from
+    // seven visits, but the fair comparison there is Standard plus overage.
+    const even = p.slug === 'standard'
+      ? breakEven({
+          priceCents,
+          perVisitCents: location.per_visit_cents,
+          visitsIncluded: p.visits_included,
+        })
+      : null;
     return {
       plan_id: p.id,
       plan: p.slug,
@@ -250,7 +283,7 @@ export async function membershipOffers(db, location, today = serviceDate()) {
       price: centsToUsd(priceCents),
       visits_included: p.visits_included,
       extras: planExtras(p),
-      break_even: { ...even, saves: centsToUsd(even.saves_cents) },
+      break_even: even && { ...even, saves: centsToUsd(even.saves_cents) },
       ...cycle,
       renews_on_label: longDate(cycle.renews_on),
       terms: renewalTerms({ priceCents, startsOn: cycle.cycle_start, renewsOn: cycle.renews_on }),
@@ -278,13 +311,16 @@ export async function visitRules(db) {
 /* ------------------------------------------------------------- billing -- */
 
 /**
- * 'test'        activates with no charge (local, or the Access preview)
+ * 'test'        activates with no charge
  * 'unavailable' no way to take payment, so nobody can join
  *
- * The safe answer is the one you get when nothing is set.
+ * 'test' needs both a local machine and no Stripe key. DEV_CODE_VIA_ACCESS
+ * is deliberately not consulted: it is set on the live site, where it lets a
+ * sign-in code be shown, and that must never also mean free memberships. A
+ * Stripe key means payment is meant to be real, so nothing is given away.
  */
 export function billingMode(env) {
-  return env.ENVIRONMENT === 'development' || env.DEV_CODE_VIA_ACCESS === '1'
+  return env.ENVIRONMENT === 'development' && !env.STRIPE_SECRET_KEY
     ? 'test'
     : 'unavailable';
 }
@@ -316,6 +352,14 @@ export async function startMembershipBilling(env, db, user, offer) {
   };
 }
 
+/** 'PLACEHOLDER-1; price_cents=5999; cycle_start=2026-12-30; renews_on=2027-01-30' */
+const agreedVersion = (offer) => [
+  RENEWAL_TERMS_VERSION,
+  `price_cents=${offer.price_cents}`,
+  `cycle_start=${offer.cycle_start}`,
+  `renews_on=${offer.renews_on}`,
+].join('; ');
+
 /**
  * Write the membership and the record of what was agreed to, together.
  *
@@ -339,14 +383,16 @@ export async function activateMembership(db, user, offer, stripe = {}) {
       user.id
     ),
     // Same append-only table as the waiver: who, which wording, when, where.
-    // typed_name is the account name; this acceptance is a ticked box.
+    // typed_name is the account name; this acceptance is a ticked box. The
+    // version carries the price and dates too, because the same wording at a
+    // different price is a different agreement.
     db.prepare(
       `INSERT INTO waiver_acceptances
          (user_id, document, version, typed_name, ip_address, user_agent)
        SELECT ?, 'membership_renewal', ?, ?, ?, ?
         WHERE EXISTS (SELECT 1 FROM memberships WHERE id = ?)`
     ).bind(
-      user.id, RENEWAL_TERMS_VERSION, `${user.first_name} ${user.last_name}`,
+      user.id, agreedVersion(offer), `${user.first_name} ${user.last_name}`,
       offer.consent?.ip ?? null, offer.consent?.user_agent ?? null, id
     ),
   ]);
@@ -367,6 +413,7 @@ export async function setCancelAtPeriodEnd(env, db, user, membership, cancel) {
       ok: false,
       status: 503,
       error: 'We could not change your renewal in the app just now. Call us and we will do it for you.',
+      support_phone: await supportPhone(db),
     };
   }
   const { meta } = await db

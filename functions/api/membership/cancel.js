@@ -9,6 +9,7 @@
 import { json, fail, currentUser } from '../../_shared/lib.js';
 import {
   closeEndedMemberships, currentMembership, memberView, setCancelAtPeriodEnd,
+  refuse,
 } from '../../_shared/membership.js';
 
 export async function onRequestPost({ request, env }) {
@@ -21,7 +22,7 @@ export async function onRequestPost({ request, env }) {
 
   if (!membership.cancel_at_period_end) {
     const done = await setCancelAtPeriodEnd(env, env.DB, user, membership, true);
-    if (!done.ok) return fail(done.error, done.status);
+    if (!done.ok) return refuse(done);
   }
 
   const after = await currentMembership(env.DB, user.id);

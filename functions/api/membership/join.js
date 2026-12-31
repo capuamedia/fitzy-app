@@ -1,9 +1,12 @@
 /**
- * POST /api/membership/join — { plan, accepted_renewal, expect_price_cents }
+ * POST /api/membership/join
+ *   { plan, accepted_renewal, expect_price_cents, expect_cycle_start,
+ *     expect_renews_on }
  *
- * The client names a plan, never a price. `expect_price_cents` is the price
- * the customer was shown when they agreed: it is compared, not used, so
- * nobody is signed up at a number they did not see.
+ * The client names a plan, never a price. The `expect_` fields are what the
+ * customer was shown when they agreed. They are compared, not used, so
+ * nobody is signed up at a price or on dates they did not see — a screen
+ * left open past midnight shows yesterday's.
  *
  * Billing happens behind startMembershipBilling(). This route never writes
  * a membership itself.
@@ -13,14 +16,15 @@ import { json, fail, currentUser } from '../../_shared/lib.js';
 import {
   closeEndedMemberships, currentMembership, memberView, pricingLocation,
   noOfferReason, membershipOffers, startMembershipBilling,
+  readObject, refuse,
 } from '../../_shared/membership.js';
 
 export async function onRequestPost({ request, env }) {
   const user = await currentUser(request, env.DB);
   if (!user) return fail('Not signed in', 401);
 
-  let body;
-  try { body = await request.json(); } catch { return fail('Expected a JSON body'); }
+  const body = await readObject(request);
+  if (!body) return fail('Expected a JSON body');
 
   await closeEndedMemberships(env.DB, user.id);
   const existing = await currentMembership(env.DB, user.id);
@@ -55,6 +59,13 @@ export async function onRequestPost({ request, env }) {
       actual_cents: offer.price_cents,
     }, 409);
   }
+  if (body.expect_cycle_start !== offer.cycle_start || body.expect_renews_on !== offer.renews_on) {
+    return json({
+      error: `Your first renewal would now be ${offer.renews_on_label}. Please check the dates and try again.`,
+      actual_cycle_start: offer.cycle_start,
+      actual_renews_on: offer.renews_on,
+    }, 409);
+  }
 
   const started = await startMembershipBilling(env, env.DB, user, {
     ...offer,
@@ -63,7 +74,7 @@ export async function onRequestPost({ request, env }) {
       user_agent: (request.headers.get('user-agent') || '').slice(0, 300) || null,
     },
   });
-  if (!started.ok) return fail(started.error, started.status);
+  if (!started.ok) return refuse(started);
 
   const membership = await currentMembership(env.DB, user.id);
   return json({

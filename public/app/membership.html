@@ -34,6 +34,8 @@
   <main class="app__body">
 
     <p class="page-sub" id="loading">Loading…</p>
+    <!-- Why the customer has just been moved. Cleared on the next move. -->
+    <p class="warn" id="notice" role="alert" hidden></p>
     <section class="view" id="view-error" hidden>
       <h1 class="page-title" tabindex="-1">Membership</h1>
       <p class="error-text">We couldn't load this. Check your connection and try again.</p>
@@ -195,9 +197,11 @@ let view = null;
 let data = null;
 let picked = null;
 
-function show(next) {
+function show(next, notice) {
   view = next;
   $('loading').hidden = true;
+  $('notice').hidden = !notice;
+  $('notice').textContent = notice || '';
   for (const v of VIEWS) $(`view-${v}`).hidden = v !== next;
   window.scrollTo(0, 0);
   $(`view-${next}`).querySelector('h1').focus({ preventScroll: true });
@@ -210,9 +214,14 @@ $('back').addEventListener('click', (e) => {
 });
 $('reload').addEventListener('click', () => location.reload());
 
-const say = (id, msg, isError = true) => {
+const say = (id, msg, isError = true, phone = null) => {
   $(id).hidden = !msg;
   $(id).textContent = msg || '';
+  if (msg && phone) {
+    const call = el('a', null, phone.display);
+    call.href = `tel:${phone.tel}`;
+    $(id).append(' ', call);
+  }
   $(id).classList.toggle('error-text', Boolean(msg) && isError);
 };
 
@@ -225,7 +234,11 @@ async function post(path, body) {
     });
     if (res.status === 401) { location.replace('/app/'); return { error: 'Please sign in again.' }; }
     const reply = await res.json();
-    return res.ok ? reply : { error: reply.error || 'Something went wrong. Try again.' };
+    return res.ok ? reply : {
+      error: reply.error || 'Something went wrong. Try again.',
+      status: res.status,
+      support_phone: reply.support_phone,
+    };
   } catch {
     return { error: 'Network problem. Try again.' };
   }
@@ -261,7 +274,9 @@ function drawOffer() {
   const { zone, offers, rules } = data;
   $('zone').textContent = `${zone.name} · ${zone.zip}`;
   $('short').replaceChildren(el('span', 'warn__title', 'The short version'));
-  if (offers[0]) $('short').append(breakEvenSentence(offers[0]));
+  const standard = offers.find((o) => o.break_even);
+  $('short').hidden = !standard;
+  if (standard) $('short').append(breakEvenSentence(standard));
   $('visitdef').textContent = visitDefinition();
   $('extra-label').textContent = `Each vehicle past the first ${rules.vehicles_included}`;
   $('extra-fee').textContent = rules.extra_vehicle;
@@ -279,7 +294,7 @@ function drawOffer() {
       price: o.price,
       unit: 'per month',
       items: [`${visits(o.visits_included)} a month`, `Up to ${cars(rules.vehicles_included)} per visit`, ...o.extras],
-      note: b.visits ? `Saves ${b.saves} a month at ${visits(b.visits)}` : null,
+      note: b?.visits ? `Saves ${b.saves} a month at ${visits(b.visits)}` : null,
       lead: i === 0,
     });
     if (!closed) {
@@ -313,7 +328,7 @@ function readyToJoin() {
 $('agree').addEventListener('change', readyToJoin);
 $('compare').addEventListener('click', () => show('offer'));
 
-function openConfirm(offer) {
+function openConfirm(offer, notice) {
   /* A tick belongs to the terms it was made under, so another plan at
      another price starts unticked. */
   if (picked !== offer) $('agree').checked = false;
@@ -333,7 +348,7 @@ function openConfirm(offer) {
     ` until I cancel, and that my card will be charged ${offer.price} each month.`);
   $('join').textContent = `Start membership — ${offer.price}`;
   readyToJoin();
-  show('confirm');
+  show('confirm', notice);
 }
 
 $('join').addEventListener('click', async () => {
@@ -347,15 +362,19 @@ $('join').addEventListener('click', async () => {
   const was = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Starting…';
+  $('notice').hidden = true;
   say('join-error', null);
   const reply = await post('/api/membership/join', {
     plan: picked.plan,
     accepted_renewal: true,
     expect_price_cents: picked.price_cents,
+    expect_cycle_start: picked.cycle_start,
+    expect_renews_on: picked.renews_on,
   });
   btn.disabled = false;
   btn.textContent = was;
-  if (reply.error) return say('join-error', reply.error);
+  if (reply.status === 409) return startOver(reply.error);
+  if (reply.error) return say('join-error', reply.error, true, reply.support_phone);
 
   const m = reply.membership;
   data = { ...data, member: true, membership: m };
@@ -370,6 +389,26 @@ $('join').addEventListener('click', async () => {
   drawMember();
   show('done');
 });
+/* What was on screen is out of date: the price, the dates, or whether they
+   are a member at all. Nothing agreed to under the old terms carries over,
+   so load the real ones, clear the tick, and say why. */
+async function startOver(reason) {
+  const plan = picked.plan;
+  picked = null;
+  $('agree').checked = false;
+  readyToJoin();
+  try {
+    const res = await fetch('/api/membership');
+    if (res.status === 401) return location.replace('/app/');
+    if (!res.ok) return show('error', reason);
+    data = await res.json();
+  } catch { return show('error', reason); }
+  const offer = data.offers?.find((o) => o.plan === plan);
+  if (offer && data.billing !== 'unavailable') {
+    drawOffer();
+    openConfirm(offer, reason);
+  } else open(reason);
+}
 $('done-go').addEventListener('click', () => show('member'));
 
 /* --- the member ----------------------------------------------------------- */
@@ -458,7 +497,7 @@ async function change(btn, path, errorId, busy) {
   const reply = await post(path);
   btn.disabled = false;
   btn.textContent = was;
-  if (reply.error) return say(errorId, reply.error);
+  if (reply.error) return say(errorId, reply.error, true, reply.support_phone);
   data.membership = reply.membership;
   drawMember();
   show('member');
@@ -468,22 +507,32 @@ $('resume').addEventListener('click', () => change($('resume'), '/api/membership
 
 /* --- load ----------------------------------------------------------------- */
 
+/* The screen that fits `data`. */
+function open(notice) {
+  if (data.member) {
+    drawMember();
+    show('member', notice);
+  } else if (data.reason) {
+    const noAddress = data.reason === 'no_address';
+    $('none-body').textContent = noAddress
+      ? 'Prices depend on where we come to you. Add an address to see yours.'
+      : "We don't deliver to your address yet, so there's no membership to offer you there.";
+    $('none-cta').textContent = noAddress ? 'Add an address' : 'My addresses';
+    $('none-cta').href = noAddress ? '/app/location.html' : '/app/locations.html';
+    show('none', notice);
+  } else {
+    drawOffer();
+    show('offer', notice);
+  }
+}
+
 try {
   const res = await fetch('/api/membership');
   if (res.status === 401) location.replace('/app/');
   else if (!res.ok) show('error');
   else {
     data = await res.json();
-    if (data.member) { drawMember(); show('member'); }
-    else if (data.reason) {
-      const noAddress = data.reason === 'no_address';
-      $('none-body').textContent = noAddress
-        ? 'Prices depend on where we come to you. Add an address to see yours.'
-        : "We don't deliver to your address yet, so there's no membership to offer you there.";
-      $('none-cta').textContent = noAddress ? 'Add an address' : 'My addresses';
-      $('none-cta').href = noAddress ? '/app/location.html' : '/app/locations.html';
-      show('none');
-    } else { drawOffer(); show('offer'); }
+    open();
   }
 } catch { show('error'); }
 </script>
