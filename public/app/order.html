@@ -62,6 +62,10 @@ let order = null;
 let busy = false;        // a cancel is in flight
 let heads = null;        // a line above the terms when they moved under the customer
 let shown = null;        // which view is on screen, to know when to move focus
+let fresh = query.get('new') === '1';   // just booked; lives here, not in the URL
+let unsure = false;      // a cancel was sent and we never learned the outcome
+let leaving = false;     // on the way back out of #cancel
+let loads = 0;           // so an old response cannot overwrite a newer one
 
 /* --- small pieces ----------------------------------------------------------- */
 
@@ -168,7 +172,7 @@ function chargesCard() {
 
   const now = el('div', 'charges__now');
   const head = el('div', 'charges__head');
-  head.append(label('Charged at booking'));
+  head.append(label(order.charges.booking.title));
   now.append(head);
   for (const l of order.charges.booking.lines) {
     now.append(line(l.label, l.amount, { note: l.note, cls: l.zero ? 'line--muted' : '' }));
@@ -240,6 +244,10 @@ function viewNew() {
   const next = card(label('What happens next'), steps);
   steps.style.marginTop = '14px';
 
+  const track = el('button', 'btn btn--primary', 'Track my order');
+  track.type = 'button';
+  track.addEventListener('click', () => { fresh = false; render(); });
+
   const c = order.cancellation;
   const policy = warn('Change of plans?', c.inside_cutoff
     ? `Free cancellation ended at ${c.cutoff_label}. Cancelling now has a ${c.fee} fee.`
@@ -254,7 +262,7 @@ function viewNew() {
     chargesCard(),
     fuelWarn(),
     policy,
-    linkButton('Track my order', `/app/order.html?id=${encodeURIComponent(order.id)}`),
+    track,
     linkButton('Back to home', '/app/home.html', 'secondary'),
     pitchCard(),
   ];
@@ -274,12 +282,28 @@ function statusBar(sub) {
   return bar;
 }
 
+/* Nobody came, or nobody recorded it. Either way it needs a person. */
+function passedWarn() {
+  const w = warn("Let's sort it out", order.window_passed);
+  if (order.support_phone) {
+    const row = el('div', 'contact-row');
+    const call = el('a', 'textlink', 'Call us');
+    call.href = `tel:${order.support_phone}`;
+    const text = el('a', 'textlink', 'Text us');
+    text.href = `sms:${order.support_phone}`;
+    row.append(text, call);
+    w.append(row);
+  }
+  return w;
+}
+
 function viewLive() {
   const out = [
-    statusBar(LIVE_COPY[order.status]),
-    whenCard('Your window'),
+    statusBar(order.window_passed ? 'This window has passed.' : LIVE_COPY[order.status]),
+    order.window_passed ? passedWarn() : null,
+    whenCard(order.window_passed ? 'Your window was' : 'Your window'),
     timelineCard(),
-    doorWarn(),
+    order.window_passed ? null : doorWarn(),
     vehiclesCard(),
     whereCard(),
     chargesCard(),
@@ -294,7 +318,7 @@ function viewLive() {
     out.push(b, el('p', `cancel-hint${c.fee_cents ? ' is-fee' : ''}`, c.fee_cents
       ? `Cancelling now has a ${c.fee} fee.`
       : c.inside_cutoff ? 'There is no cancellation fee.' : `Free to cancel until ${c.cutoff_label}.`));
-  } else if (order.support_phone) {
+  } else if (order.support_phone && !order.window_passed) {
     const row = el('div', 'actions');
     row.append(contactLink('Need to make a change? Text us at'));
     out.push(row);
@@ -366,13 +390,13 @@ function vehicleReceipt(v) {
 
 function totalsCard() {
   const ch = order.charges;
-  const c = card(label('Fuel, charged after delivery'));
+  const c = card(label('Fuel'));
   if (ch.fuel.state === 'settled') {
     for (const v of order.vehicles) if (v.billed) c.append(line(v.display, v.billed.line_total));
   }
   c.append(line('Fuel total', ch.fuel.amount, { cls: 'line--total' }));
 
-  const bl = label('Charged at booking');
+  const bl = label(ch.booking.title);
   bl.style.marginTop = '18px';
   c.append(bl);
   for (const l of ch.booking.lines) c.append(line(l.label, l.amount, { note: l.note, cls: l.zero ? 'line--muted' : '' }));
@@ -410,9 +434,7 @@ function viewDelivered() {
 
 function moneyLines(m) {
   const out = m.lines.map((l) => line(l.label, l.amount));
-  out.push(m.owed_cents
-    ? line('You pay', m.owed, { cls: 'line--total' })
-    : line('Refund to you', m.refund, { cls: 'line--total' }));
+  out.push(line(m.outcome.label, m.outcome.amount, { cls: 'line--total' }));
   return out;
 }
 
@@ -461,9 +483,22 @@ async function openCancel() {
   if (order?.cancellation) location.hash = 'cancel';
 }
 
+/* Take #cancel off the URL. If this page put it there, that is a step back,
+   so the customer's own Back button is not left with a dead stop. The mark
+   is on the history entry itself, so it survives a reload. */
+function dropHash() {
+  if (leaving || location.hash !== '#cancel') return;
+  if (history.state?.pushed) {
+    leaving = true;
+    history.back();
+  } else {
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+}
+
 const closeCancel = () => {
   heads = null;
-  history.replaceState(null, '', location.pathname + location.search);
+  dropHash();
   render();
 };
 
@@ -485,12 +520,12 @@ function viewCancel() {
 
   let outcome;
   if (c.owed_cents) {
-    outcome = `The fee is more than you paid at booking, so ${c.owed} more would be charged.`;
+    outcome = `The fee is more than your booking total, so ${c.owed} would be due.`;
   } else if (c.refund_cents) {
     outcome = c.fee_cents
-      ? `The fee comes out of what you paid at booking, and ${c.refund} goes back to you.`
-      : `${c.refund} goes back to you.`;
-  } else outcome = c.fee_cents ? 'The fee uses up what you paid at booking.' : 'You paid nothing at booking, so there is nothing to refund.';
+      ? `The fee comes out of your booking total, and ${c.refund} would be due back to you.`
+      : `Your full booking total of ${c.refund} would be due back to you.`;
+  } else outcome = c.fee_cents ? 'The fee uses up your booking total.' : 'Your booking total was $0.00, so there is nothing to refund.';
   if (order.is_member_visit) outcome += ' The visit goes back on your plan.';
   out.push(warn(c.fee_cents ? `This has a ${c.fee} fee` : 'No cancellation fee', outcome, c.fee_cents ? 'warn--fee' : ''));
   out.push(card(...moneyLines(c)));
@@ -556,24 +591,30 @@ async function submitCancel(terms, { go, keep, error }) {
       }),
     });
     const data = await res.json().catch(() => ({}));
-    busy = false;
 
     if (res.status === 401) { location.replace('/app/'); return; }
     if (res.status === 409 && data.terms_changed) {
+      busy = false;
       order.cancellation = data.cancellation;
       heads = data.error;
       render();
       window.scrollTo({ top: 0 });
       return;
     }
-    if (res.ok || res.status === 409) {
-      // Cancelled, or it moved on without us (en route, already cancelled).
-      // Either way the order page is where the truth is.
-      closeCancel();
+    if (data.order && (res.ok || res.status === 409)) {
+      // Cancelled, or it moved on without us (en route, window over). The
+      // answer carries the order as it now stands, so draw that. Asking
+      // again could fail and leave a cancelled order looking live.
+      busy = false;
+      loads += 1;
+      order = data.order;
+      unsure = false;
+      heads = null;
+      $('stale').hidden = true;
       toast(res.ok
-        ? (data.cancellation.fee_cents ? `Delivery cancelled with a ${data.cancellation.fee} fee.` : 'Delivery cancelled. No fee.')
+        ? (order.cancelled.fee_cents ? `Delivery cancelled with a ${order.cancelled.fee} fee.` : 'Delivery cancelled. No fee.')
         : data.error, !res.ok);
-      await load({ quiet: true });
+      render();
       window.scrollTo({ top: 0 });
       return;
     }
@@ -581,12 +622,21 @@ async function submitCancel(terms, { go, keep, error }) {
   } catch {
     // The response can be lost after the server has acted, so do not claim
     // that nothing happened. Look, then say.
+    unsure = true;
+    const known = await load({ quiet: true });
     busy = false;
-    const ok = await load({ quiet: true });
-    if (ok && order.status === 'cancelled') { closeCancel(); toast('Delivery cancelled.'); return; }
-    error.textContent = ok
+    if (known && !order.cancellation) {
+      if (order.status === 'cancelled') toast('Delivery cancelled.');
+      render();
+      return;
+    }
+    if (!order) return;      // load() has already said it is gone
+    const problem = known
       ? "We couldn't cancel this delivery. It's still booked and there is no fee. Please try again."
       : "We couldn't reach Fitzy, so we can't tell whether this was cancelled. Check your connection and try again.";
+    // They may have pressed Back while it was sending.
+    if (location.hash !== '#cancel') { render(); if (known) toast(problem, true); return; }
+    error.textContent = problem;
     error.hidden = false;
     go.disabled = keep.disabled = false;
     go.textContent = text;
@@ -606,8 +656,20 @@ function toast(text, fail = false) {
 
 function render() {
   if (!order) return;
-  const cancelling = location.hash === '#cancel' && order.cancellation;
-  const isNew = query.get('new') === '1' && ['scheduled', 'confirmed'].includes(order.status);
+  // Nothing left to cancel: leave the step, which also lets refresh resume.
+  if (location.hash === '#cancel' && !order.cancellation) dropHash();
+  const cancelling = location.hash === '#cancel' && !leaving && order.cancellation;
+
+  // The last copy says this order is live, and it may not be any more.
+  if (unsure && !cancelling) {
+    $('stale').hidden = true;
+    dead("We can't tell if this was cancelled", "We couldn't reach Fitzy to check. Please try again.", true);
+    shown = 'unsure';
+    return;
+  }
+  // The terms are what the confirmation prints, so without them there is
+  // no confirmation to show.
+  const isNew = fresh && order.cancellation;
   const name = cancelling ? 'cancel' : isNew ? 'new' : order.status;
 
   const nodes = cancelling ? viewCancel()
@@ -629,6 +691,13 @@ function render() {
     window.scrollTo({ top: 0 });
   }
   shown = name;
+
+  // The confirmation is for the moment after booking. Off the URL, a reload
+  // or a Back lands on the tracking view.
+  if (query.has('new')) {
+    query.delete('new');
+    history.replaceState(history.state, '', `${location.pathname}?${query}${location.hash}`);
+  }
 }
 
 function dead(title, text, retry) {
@@ -650,11 +719,15 @@ function dead(title, text, retry) {
 
 /** True if a fresh copy arrived. `quiet` leaves drawing to the caller's view. */
 async function load({ quiet = false } = {}) {
-  let res;
+  const mine = ++loads;
+  let res, got = null;
   try {
     res = await fetch(api);
-    if (res.ok) order = (await res.json()).order;
+    if (res.ok) got = (await res.json()).order;
   } catch { res = null; }
+  // Something newer already answered. This copy is out of date.
+  if (mine !== loads) return false;
+  if (got) { order = got; unsure = false; }
 
   if (res?.status === 401) { location.replace('/app/'); return false; }
   if (res?.status === 404) {
@@ -663,7 +736,10 @@ async function load({ quiet = false } = {}) {
     return false;
   }
   if (!res?.ok) {
-    if (order) {
+    if (unsure) {
+      // The cancel step says so itself; anywhere else, render() does.
+      if (location.hash !== '#cancel') render();
+    } else if (order) {
       // Keep the last known status up. An empty page here reads as "my
       // order is gone".
       const s = $('stale');
@@ -684,7 +760,16 @@ $('back').addEventListener('click', (e) => {
   e.preventDefault();
   if (!busy) closeCancel();
 });
-window.addEventListener('hashchange', () => { if (!busy) { heads = null; render(); } });
+window.addEventListener('hashchange', () => {
+  leaving = false;
+  // Any arrival at #cancel by hashchange has this page one step behind it.
+  if (location.hash === '#cancel') history.replaceState({ pushed: true }, '');
+  if (!busy) { heads = null; render(); }
+});
+// Restored whole from the back/forward cache, memory and all.
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) { fresh = false; if (!busy) load({ quiet: true }); }
+});
 
 $('viewer-close').addEventListener('click', () => $('viewer').close());
 

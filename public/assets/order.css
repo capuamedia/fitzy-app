@@ -188,3 +188,6 @@ a.rowcard:hover { color: var(--text); }
 .rowcard__foot span:last-child { font-weight: 700; color: var(--navy-ink); font-variant-numeric: tabular-nums; text-align: right; }
 .month { margin-top: 10px; padding-left: 2px; }
 .skeleton--card { height: 96px; border-radius: var(--r-card); }
+
+.contact-row { display: flex; gap: 24px; margin-top: 10px; }
+.contact-row .textlink { text-decoration: none; }

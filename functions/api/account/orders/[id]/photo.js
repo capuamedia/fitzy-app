@@ -9,6 +9,10 @@
 
 import { fail, currentUser } from '../../../../_shared/lib.js';
 
+// The stored type came from whoever uploaded the file. Anything that is not
+// one of these is handed over as a download, never rendered on our origin.
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif'];
+
 export async function onRequestGet({ request, env, params }) {
   const user = await currentUser(request, env.DB);
   if (!user) return fail('Not signed in', 401);
@@ -30,10 +34,18 @@ export async function onRequestGet({ request, env, params }) {
   const object = await env.PHOTOS.get(photo.r2_key);
   if (!object) return fail('Not found', 404);
 
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  headers.set('etag', object.httpEtag);
-  headers.set('x-content-type-options', 'nosniff');
-  headers.set('cache-control', 'private, max-age=3600');
+  const stored = new Headers();
+  object.writeHttpMetadata(stored);
+  const type = (stored.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  const isImage = IMAGE_TYPES.includes(type);
+
+  const headers = new Headers({
+    'content-type': isImage ? type : 'application/octet-stream',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
+    'cache-control': 'private, max-age=3600',
+    etag: object.httpEtag,
+  });
+  if (!isImage) headers.set('content-disposition', 'attachment');
   return new Response(object.body, { headers });
 }
